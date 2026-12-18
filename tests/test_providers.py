@@ -263,7 +263,10 @@ class TestProviders(unittest.TestCase):
         self.assertAlmostEqual(res.cost_usd, 0.15, places=6)
 
     def test_sse_token_streaming_and_asyncio_runner(self) -> None:
+        observed_payloads: list[dict] = []
+
         def fake_openai_sse(url, payload, headers, timeout_s):
+            observed_payloads.append(payload)
             self.assertTrue(payload["stream"])
             yield None, json.dumps({"choices": [{"delta": {"content": "Hel"}}]})
             yield None, json.dumps({"choices": [{"delta": {"content": "lo"}}]})
@@ -273,6 +276,11 @@ class TestProviders(unittest.TestCase):
 
         oai = OpenAICompatProvider(model="gpt-4o-mini", api_key="k", http_stream=fake_openai_sse)
         oai_chunks = list(oai.generate_stream([Message(role="user", content="hi")], []))
+        self.assertEqual(observed_payloads[0].get("stream_options"), {"include_usage": True})
+
+        oai_no_usage = OpenAICompatProvider(model="gpt-4o-mini", api_key="k", include_stream_usage=False, http_stream=fake_openai_sse)
+        list(oai_no_usage.generate_stream([Message(role="user", content="hi")], []))
+        self.assertNotIn("stream_options", observed_payloads[1])
         self.assertEqual([c for c in oai_chunks if isinstance(c, str)], ["Hel", "lo"])
         oai_resp = oai_chunks[-1]
         self.assertEqual(oai_resp.content, "Hello")
@@ -388,6 +396,35 @@ class TestProviders(unittest.TestCase):
             gem_payload = GeminiProvider(api_key="k").build_payload([msg], [])
             self.assertIn("inlineData", gem_payload["contents"][0]["parts"][1])
             self.assertIn("fileData", gem_payload["contents"][0]["parts"][2])
+
+    def test_runner_preserves_multimodal_attachments_and_router_caps_events(self) -> None:
+        seen_attachments: list[list[Attachment]] = []
+
+        class InspectAttachmentsProvider(MockProvider):
+            def generate(self, messages, tools):
+                user_msg = next(m for m in messages if m.role == "user")
+                seen_attachments.append(list(user_msg.attachments))
+                return ModelResponse(content="received image")
+
+        att = Attachment(media_type="image/png", url="https://example.com/a.png")
+        runner = AgentRunner(provider=InspectAttachmentsProvider(), tools=ToolRegistry(), system_prompt="sys", trace_dir=None)
+        res = runner.run("Look at this", attachments=[att])
+        self.assertEqual(res.final_output, "received image")
+        self.assertEqual(len(seen_attachments[0]), 1)
+        self.assertEqual(seen_attachments[0][0].url, "https://example.com/a.png")
+
+        class AlwaysFail(MockProvider):
+            def generate(self, messages, tools):
+                raise ProviderHTTPError(503, "https://p.example", "down")
+
+        router = ProviderRouter(
+            [AlwaysFail(), MockProvider(scripted_responses=[ModelResponse(content="ok")] * 5)],
+            failure_threshold=10,
+            max_fallback_events=2,
+        )
+        for idx in range(4):
+            router.generate([Message(role="user", content=str(idx))], [])
+        self.assertEqual(len(router.fallback_events), 2)
 
 
 if __name__ == "__main__":

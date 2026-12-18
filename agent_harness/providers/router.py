@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass
 import threading
@@ -72,6 +73,7 @@ class ProviderRouter(BaseProvider):
         *,
         failure_threshold: int = 3,
         cooldown_s: float = 30.0,
+        max_fallback_events: int = 200,
     ) -> None:
         if not providers:
             raise ValueError("ProviderRouter requires at least one provider.")
@@ -82,7 +84,7 @@ class ProviderRouter(BaseProvider):
         self._lock = threading.Lock()
         self._last_used_provider: str = self.providers[0].name
         self._last_provider_var: ContextVar[str | None] = ContextVar(f"router_last_{id(self)}", default=None)
-        self.fallback_events: list[dict[str, Any]] = []
+        self.fallback_events: deque[dict[str, Any]] = deque(maxlen=max(1, max_fallback_events))
         self._failures: dict[int, int] = {i: 0 for i in range(len(self.providers))}
         self._open_until: dict[int, float] = {i: 0.0 for i in range(len(self.providers))}
 
@@ -146,7 +148,8 @@ class ProviderRouter(BaseProvider):
                 if not self._should_failover(exc):
                     raise
                 self._record_failure(idx, pos, candidates, exc)
-        assert last_err is not None
+        if last_err is None:
+            raise RuntimeError("ProviderRouter had no candidate providers to execute.")
         raise last_err
 
     def generate_stream(self, messages: list[Message], tools: list[ToolSpec]) -> Iterator[str | ModelResponse]:
@@ -171,5 +174,6 @@ class ProviderRouter(BaseProvider):
                 if emitted_delta or not self._should_failover(exc):
                     raise
                 self._record_failure(idx, pos, candidates, exc)
-        assert last_err is not None
+        if last_err is None:
+            raise RuntimeError("ProviderRouter had no candidate providers to execute.")
         raise last_err

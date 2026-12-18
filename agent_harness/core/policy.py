@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from .hooks import BaseHook, HookDecision
 from .tools import ToolSpec
-from .types import Message, RunContext, ToolCall, ToolResult, get_current_context
+from .types import Message, ModelResponse, RunContext, ToolCall, ToolResult, get_current_context
 
 
 _DEFAULT_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -179,6 +179,20 @@ class RedactionHook(BaseHook):
                     )
                     for tc in msg.tool_calls
                 ]
+
+    def after_llm(self, step: int, response: ModelResponse) -> None:
+        if response.content:
+            response.content = self._clean(response.content)
+        if response.tool_calls:
+            response.tool_calls = [
+                ToolCall(
+                    id=tc.id,
+                    name=tc.name,
+                    arguments=self.sanitize_payload(tc.arguments),
+                    metadata=dict(tc.metadata),
+                )
+                for tc in response.tool_calls
+            ]
 
     def after_tool(self, step: int, result: ToolResult) -> None:
         if result.output:

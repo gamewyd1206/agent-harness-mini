@@ -109,6 +109,7 @@ class FileOutputSink:
         self.append = append
         self.formatter = formatter
         self.name = name
+        self._lock = threading.Lock()
 
     def _resolve_path(self, result: RunResult) -> Path:
         ctx = result.context
@@ -128,41 +129,45 @@ class FileOutputSink:
 
         if self.formatter is not None:
             content = self.formatter(result)
-            mode = "a" if self.append else "w"
-            with target.open(mode, encoding="utf-8") as fh:
-                fh.write(content)
+            if self.append:
+                with self._lock, target.open("a", encoding="utf-8") as fh:
+                    fh.write(content)
+            else:
+                atomic_write_text(target, content)
             return DeliveryReceipt(sink_name=self.name, ok=True, target=str(target), detail=f"wrote {len(content)} chars")
 
         if self.fmt == "csv":
-            write_header = not target.exists() or target.stat().st_size == 0
             rec = _result_record(result)
-            buf = io.StringIO()
-            writer = csv.writer(buf)
-            if write_header:
-                writer.writerow(["run_id", "branch", "tenant_id", "user_id", "stopped_reason", "steps", "total_tokens", "cost_usd", "final_output"])
-            writer.writerow([
-                rec["run_id"],
-                rec["branch"],
-                rec["tenant_id"],
-                rec["user_id"],
-                rec["stopped_reason"],
-                rec["steps"],
-                rec["total_tokens"],
-                f"{rec['cost_usd']:.6f}",
-                rec["final_output"],
-            ])
-            with target.open("a", encoding="utf-8", newline="") as fh:
-                fh.write(buf.getvalue())
+            with self._lock:
+                write_header = not target.exists() or target.stat().st_size == 0
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                if write_header:
+                    writer.writerow(["run_id", "branch", "tenant_id", "user_id", "stopped_reason", "steps", "total_tokens", "cost_usd", "final_output"])
+                writer.writerow([
+                    rec["run_id"],
+                    rec["branch"],
+                    rec["tenant_id"],
+                    rec["user_id"],
+                    rec["stopped_reason"],
+                    rec["steps"],
+                    rec["total_tokens"],
+                    f"{rec['cost_usd']:.6f}",
+                    rec["final_output"],
+                ])
+                with target.open("a", encoding="utf-8", newline="") as fh:
+                    fh.write(buf.getvalue())
             return DeliveryReceipt(sink_name=self.name, ok=True, target=str(target), detail="appended csv row")
 
         content = format_result(result, self.fmt)
         if self.fmt == "jsonl":
-            with target.open("a", encoding="utf-8") as fh:
+            with self._lock, target.open("a", encoding="utf-8") as fh:
                 fh.write(content + "\n")
-        else:
-            mode = "a" if self.append else "w"
-            with target.open(mode, encoding="utf-8") as fh:
+        elif self.append:
+            with self._lock, target.open("a", encoding="utf-8") as fh:
                 fh.write(content)
+        else:
+            atomic_write_text(target, content)
         return DeliveryReceipt(sink_name=self.name, ok=True, target=str(target), detail=f"wrote {self.fmt}")
 
 

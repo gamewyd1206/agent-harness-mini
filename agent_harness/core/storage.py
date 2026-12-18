@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 import threading
 from typing import Annotated, Any, Protocol, runtime_checkable
 import uuid
+from weakref import WeakValueDictionary
 
 from .session import Session, atomic_write_text
 from .tools import ToolSpec, tool
@@ -62,6 +64,13 @@ class MemorySessionStore:
             self._items.pop(session_id, None)
 
 
+class _RefLock:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
 class FileSessionStore:
     """Thread-safe per-session-id store writing <directory>/<session_id>.session.jsonl atomically."""
 
@@ -69,33 +78,36 @@ class FileSessionStore:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self._locks_guard = threading.Lock()
-        self._session_locks: dict[str, threading.Lock] = {}
+        self._session_locks: WeakValueDictionary[str, _RefLock] = WeakValueDictionary()
 
-    def _lock_for(self, session_id: str) -> threading.Lock:
+    def _lock_for(self, session_id: str) -> _RefLock:
         with self._locks_guard:
-            lock = self._session_locks.get(session_id)
-            if lock is None:
-                lock = threading.Lock()
-                self._session_locks[session_id] = lock
-            return lock
+            ref = self._session_locks.get(session_id)
+            if ref is None:
+                ref = _RefLock()
+                self._session_locks[session_id] = ref
+            return ref
 
     def _path_for(self, session_id: str) -> Path:
         safe_id = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in session_id)
         return self.directory / f"{safe_id}.session.jsonl"
 
     def save(self, session: Session) -> None:
-        with self._lock_for(session.session_id):
+        ref = self._lock_for(session.session_id)
+        with ref.lock:
             session.save(self._path_for(session.session_id))
 
     def load(self, session_id: str) -> Session | None:
-        with self._lock_for(session_id):
+        ref = self._lock_for(session_id)
+        with ref.lock:
             target = self._path_for(session_id)
             if not target.is_file():
                 return None
             return Session.load(target)
 
     def delete(self, session_id: str) -> None:
-        with self._lock_for(session_id):
+        ref = self._lock_for(session_id)
+        with ref.lock:
             target = self._path_for(session_id)
             if target.is_file():
                 target.unlink()
@@ -109,11 +121,12 @@ class TraceSink(Protocol):
 
 
 class MemoryTraceSink:
-    """Thread-safe in-memory TraceSink storing structured events by run_id."""
+    """Thread-safe bounded in-memory TraceSink storing structured events by run_id."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_runs: int | None = 1000) -> None:
+        self.max_runs = max(1, max_runs) if max_runs is not None else None
         self._lock = threading.Lock()
-        self._events: dict[str, list[dict[str, Any]]] = {}
+        self._events: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
 
     def emit(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:
         entry = {
@@ -122,7 +135,16 @@ class MemoryTraceSink:
             "payload": dict(payload),
         }
         with self._lock:
-            self._events.setdefault(run_id, []).append(entry)
+            bucket = self._events.get(run_id)
+            if bucket is None:
+                bucket = []
+                self._events[run_id] = bucket
+            else:
+                self._events.move_to_end(run_id)
+            bucket.append(entry)
+            if self.max_runs is not None:
+                while len(self._events) > self.max_runs:
+                    self._events.popitem(last=False)
 
     def events(self, run_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -130,19 +152,25 @@ class MemoryTraceSink:
 
 
 class FileTraceSink:
-    """Default JSONL file TraceSink backed by TraceRecorder."""
+    """Default JSONL file TraceSink backed by LRU-bounded TraceRecorder cache."""
 
-    def __init__(self, trace_dir: str | Path) -> None:
+    def __init__(self, trace_dir: str | Path, *, max_cached_recorders: int = 256) -> None:
         self.trace_dir = Path(trace_dir)
+        self.trace_dir.mkdir(parents=True, exist_ok=True)
+        self.max_cached_recorders = max(1, max_cached_recorders)
         self._lock = threading.Lock()
-        self._recorders: dict[str, TraceRecorder] = {}
+        self._recorders: OrderedDict[str, TraceRecorder] = OrderedDict()
 
     def _get_recorder(self, run_id: str) -> TraceRecorder:
         with self._lock:
             rec = self._recorders.get(run_id)
-            if rec is None:
-                rec = TraceRecorder(self.trace_dir, run_id)
-                self._recorders[run_id] = rec
+            if rec is not None:
+                self._recorders.move_to_end(run_id)
+                return rec
+            rec = TraceRecorder(self.trace_dir, run_id)
+            self._recorders[run_id] = rec
+            while len(self._recorders) > self.max_cached_recorders:
+                self._recorders.popitem(last=False)
             return rec
 
     def emit(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:

@@ -320,7 +320,17 @@ class AgentRunner:
                     break
 
                 steps_taken = step
-                outgoing = [Message(role=m.role, content=m.content, tool_calls=list(m.tool_calls), tool_call_id=m.tool_call_id, name=m.name) for m in context.messages()]
+                outgoing = [
+                    Message(
+                        role=m.role,
+                        content=m.content,
+                        tool_calls=list(m.tool_calls),
+                        tool_call_id=m.tool_call_id,
+                        name=m.name,
+                        attachments=list(m.attachments),
+                    )
+                    for m in context.messages()
+                ]
                 self.hooks.run_before_llm(step, outgoing)
 
                 resp_box: list[ModelResponse] = []
@@ -509,7 +519,8 @@ class AgentRunner:
 
             if pending_resume is not None:
                 pending, approved, note = pending_resume
-                assert session is not None
+                if session is None:
+                    raise RuntimeError("Cannot resume without a session.")
                 yield self._emit_resume_start(sink, run_id, session, run_ctx, pending, approved, note)
                 start_step = pending.step + 1
             else:
@@ -561,7 +572,8 @@ class AgentRunner:
                 on_event(ev)
             if ev.type == "run_end" and "result" in ev.data:
                 final_result = ev.data["result"]
-        assert final_result is not None
+        if final_result is None:
+            raise RuntimeError("Run stream terminated without a run_end result.")
         return final_result
 
     def run(self, user_prompt: str, *, on_event: Callable[[Event], None] | None = None, **kwargs: Any) -> RunResult:

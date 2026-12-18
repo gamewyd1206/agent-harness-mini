@@ -76,6 +76,7 @@ class HarnessHTTPServer:
         api_key: str | None = None,
         max_body_bytes: int = 2 * 1024 * 1024,
         max_concurrent_runs: int = 32,
+        request_timeout_s: float = 60.0,
     ) -> None:
         self.runner = runner
         self.host = host
@@ -83,6 +84,7 @@ class HarnessHTTPServer:
         self.api_key = api_key
         self.max_body_bytes = max(1, int(max_body_bytes))
         self.max_concurrent_runs = max(1, int(max_concurrent_runs))
+        self.request_timeout_s = max(1.0, float(request_timeout_s))
         self._concurrency_sem = threading.BoundedSemaphore(self.max_concurrent_runs)
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -146,9 +148,42 @@ class HarnessHTTPServer:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = parent.request_timeout_s
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
+
+            def _request_id(self) -> str:
+                raw = (self.headers.get("X-Request-ID") or "").strip()
+                return raw[:128] if raw else ""
+
+            @staticmethod
+            def _build_context(body: dict[str, Any], req_id: str) -> RunContext | None:
+                ctx_raw = body.get("context")
+                if isinstance(ctx_raw, dict):
+                    data = dict(ctx_raw)
+                    if req_id and not data.get("trace_id"):
+                        data["trace_id"] = req_id
+                    return RunContext.from_dict(data)
+                return RunContext(trace_id=req_id) if req_id else None
+
+            @staticmethod
+            def _reply_headers(req_id: str | None, extra: dict[str, str] | None = None) -> dict[str, str] | None:
+                headers = dict(extra) if extra else {}
+                if req_id:
+                    headers.setdefault("X-Request-ID", req_id)
+                return headers or None
+
+            def _acquire_slot(self, req_id: str) -> bool:
+                if parent._concurrency_sem.acquire(blocking=False):
+                    return True
+                parent._record_concurrency_rejection()
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"error": "too many concurrent runs; retry shortly"},
+                    extra_headers=self._reply_headers(req_id, {"Retry-After": "1"}),
+                )
+                return False
 
             def _send_bytes(
                 self, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None
@@ -228,184 +263,240 @@ class HarnessHTTPServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
+                req_id = self._request_id()
                 if path.startswith("/v1/") and not self._authorized():
-                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, extra_headers=self._reply_headers(req_id))
                     return
 
                 try:
                     body = self._read_json()
                 except _PayloadTooLargeError as exc:
-                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)})
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        {"error": str(exc)},
+                        extra_headers=self._reply_headers(req_id),
+                    )
                     return
                 except Exception as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON: {exc}"})
-                    return
-
-                if path == "/v1/dlq/retry":
-                    pipeline = parent.runner.output_sinks
-                    if pipeline is None or pipeline.dead_letter_store is None:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "runner has no dead_letter_store configured"})
-                        return
-                    try:
-                        receipts = pipeline.retry_dead_letters()
-                    except Exception as exc:
-                        parent._record_error_metric()
-                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
-                        return
                     self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "replayed": len(receipts),
-                            "receipts": [
-                                {"sink": r.sink_name, "ok": r.ok, "skipped": r.skipped, "target": r.target, "detail": r.detail}
-                                for r in receipts
-                            ],
-                        },
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": f"invalid JSON: {exc}"},
+                        extra_headers=self._reply_headers(req_id),
                     )
                     return
 
-                if path in {"/v1/runs", "/v1/runs/stream"}:
-                    prompt = body.get("prompt")
-                    if not isinstance(prompt, str) or not prompt:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "field 'prompt' is required"})
-                        return
-                    ctx_raw = body.get("context")
-                    ctx = RunContext.from_dict(ctx_raw) if isinstance(ctx_raw, dict) else None
-                    effective_tenant = ctx.tenant_id if ctx else "default"
-                    atts = [Attachment.from_dict(a) for a in (body.get("attachments") or []) if isinstance(a, dict)]
-                    schema = body.get("response_schema") if isinstance(body.get("response_schema"), dict) else None
-                    dry_run = body.get("dry_run") if isinstance(body.get("dry_run"), bool) else None
+                if path == "/v1/dlq/retry":
+                    self._handle_dlq_retry(req_id)
+                elif path in {"/v1/runs", "/v1/runs/stream"}:
+                    self._handle_runs(path, body, req_id)
+                elif path.startswith("/v1/sessions/") and path.endswith("/resume"):
+                    self._handle_resume(path, body, req_id)
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"}, extra_headers=self._reply_headers(req_id))
 
-                    session: Session | None = None
-                    session_id = body.get("session_id")
-                    if isinstance(session_id, str) and session_id:
-                        store = parent.runner.session_store
-                        loaded = store.load(session_id) if store else None
-                        if loaded is not None and loaded.tenant_id != effective_tenant:
-                            self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: session belongs to another tenant"})
-                            return
-                        session = loaded or Session(
-                            session_id=session_id,
-                            branch=parent.runner.branch_name,
-                            tenant_id=effective_tenant,
-                        )
+            def _handle_dlq_retry(self, req_id: str) -> None:
+                pipeline = parent.runner.output_sinks
+                if pipeline is None or pipeline.dead_letter_store is None:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "runner has no dead_letter_store configured"},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+                try:
+                    receipts = pipeline.retry_dead_letters()
+                except Exception as exc:
+                    parent._record_error_metric()
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"error": f"{type(exc).__name__}: {exc}"},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "replayed": len(receipts),
+                        "receipts": [
+                            {"sink": r.sink_name, "ok": r.ok, "skipped": r.skipped, "target": r.target, "detail": r.detail}
+                            for r in receipts
+                        ],
+                    },
+                    extra_headers=self._reply_headers(req_id),
+                )
 
-                    if not parent._concurrency_sem.acquire(blocking=False):
-                        parent._record_concurrency_rejection()
+            def _handle_runs(self, path: str, body: dict[str, Any], req_id: str) -> None:
+                prompt = body.get("prompt")
+                if not isinstance(prompt, str) or not prompt:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "field 'prompt' is required"},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+                ctx = self._build_context(body, req_id)
+                effective_tenant = ctx.tenant_id if ctx else "default"
+                atts = [Attachment.from_dict(a) for a in (body.get("attachments") or []) if isinstance(a, dict)]
+                schema = body.get("response_schema") if isinstance(body.get("response_schema"), dict) else None
+                dry_run = body.get("dry_run") if isinstance(body.get("dry_run"), bool) else None
+
+                session: Session | None = None
+                session_id = body.get("session_id")
+                if isinstance(session_id, str) and session_id:
+                    store = parent.runner.session_store
+                    loaded = store.load(session_id) if store else None
+                    if loaded is not None and loaded.tenant_id != effective_tenant:
                         self._send_json(
-                            HTTPStatus.TOO_MANY_REQUESTS,
-                            {"error": "too many concurrent runs; retry shortly"},
-                            extra_headers={"Retry-After": "1"},
+                            HTTPStatus.FORBIDDEN,
+                            {"error": "forbidden: session belongs to another tenant"},
+                            extra_headers=self._reply_headers(req_id),
                         )
                         return
+                    session = loaded or Session(
+                        session_id=session_id,
+                        branch=parent.runner.branch_name,
+                        tenant_id=effective_tenant,
+                    )
 
-                    if path == "/v1/runs":
-                        try:
-                            res = parent.runner.run(
-                                prompt,
-                                attachments=atts or None,
-                                session=session,
-                                context=ctx,
-                                response_schema=schema,
-                                dry_run=dry_run,
-                            )
-                        except Exception as exc:
-                            parent._record_error_metric()
-                            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
-                            return
-                        finally:
-                            parent._concurrency_sem.release()
-                        parent._record_result_metrics(res)
-                        self._send_json(HTTPStatus.OK, _result_to_dict(res))
-                        return
+                if not self._acquire_slot(req_id):
+                    return
 
-                    # /v1/runs/stream (SSE)
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    cancel_token = CancelToken()
+                if path == "/v1/runs":
                     try:
-                        for ev in parent.runner.run_stream(
+                        res = parent.runner.run(
                             prompt,
                             attachments=atts or None,
                             session=session,
                             context=ctx,
-                            cancel_token=cancel_token,
                             response_schema=schema,
                             dry_run=dry_run,
-                            stream_tokens=True,
-                        ):
-                            if ev.type == "run_end" and isinstance(ev.data.get("result"), RunResult):
-                                parent._record_result_metrics(ev.data["result"])
-                            payload = json.dumps(_event_to_dict(ev), ensure_ascii=False)
-                            frame = f"event: {ev.type}\ndata: {payload}\n\n".encode("utf-8")
-                            try:
-                                self.wfile.write(frame)
-                                self.wfile.flush()
-                            except (BrokenPipeError, ConnectionResetError, OSError):
-                                cancel_token.cancel("client disconnected")
-                                break
-                    except Exception as exc:
-                        parent._record_error_metric()
-                        err_frame = f"event: error\ndata: {json.dumps({'error': f'{type(exc).__name__}: {exc}'})}\n\n".encode("utf-8")
-                        try:
-                            self.wfile.write(err_frame)
-                            self.wfile.flush()
-                        except OSError:
-                            pass
-                    finally:
-                        parent._concurrency_sem.release()
-                    self.close_connection = True
-                    return
-
-                if path.startswith("/v1/sessions/") and path.endswith("/resume"):
-                    parts = path.strip("/").split("/")
-                    if len(parts) != 4:
-                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "invalid resume path"})
-                        return
-                    session_id = parts[2]
-                    store = parent.runner.session_store
-                    if store is None:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "runner has no session_store configured"})
-                        return
-                    session = store.load(session_id)
-                    if session is None:
-                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"session '{session_id}' not found"})
-                        return
-                    ctx_raw = body.get("context")
-                    ctx = RunContext.from_dict(ctx_raw) if isinstance(ctx_raw, dict) else None
-                    effective_tenant = ctx.tenant_id if ctx else "default"
-                    if session.tenant_id != effective_tenant:
-                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: session belongs to another tenant"})
-                        return
-                    if session.pending_approval is None:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"session '{session_id}' has no pending approval"})
-                        return
-                    approved = bool(body.get("approved", False))
-                    note = str(body.get("note", ""))
-                    if not parent._concurrency_sem.acquire(blocking=False):
-                        parent._record_concurrency_rejection()
-                        self._send_json(
-                            HTTPStatus.TOO_MANY_REQUESTS,
-                            {"error": "too many concurrent runs; retry shortly"},
-                            extra_headers={"Retry-After": "1"},
                         )
-                        return
-                    try:
-                        res = parent.runner.resume(session, approved=approved, approver_note=note, context=ctx)
                     except Exception as exc:
                         parent._record_error_metric()
-                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+                        self._send_json(
+                            HTTPStatus.INTERNAL_SERVER_ERROR,
+                            {"error": f"{type(exc).__name__}: {exc}"},
+                            extra_headers=self._reply_headers(req_id),
+                        )
                         return
                     finally:
                         parent._concurrency_sem.release()
                     parent._record_result_metrics(res)
-                    self._send_json(HTTPStatus.OK, _result_to_dict(res))
+                    resp_req_id = req_id or (res.context.trace_id if res.context else "")
+                    self._send_json(HTTPStatus.OK, _result_to_dict(res), extra_headers=self._reply_headers(resp_req_id))
                     return
 
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                self._handle_run_stream(prompt, atts, session, ctx, schema, dry_run, req_id)
+
+            def _handle_run_stream(
+                self,
+                prompt: str,
+                atts: list[Attachment],
+                session: Session | None,
+                ctx: RunContext | None,
+                schema: dict[str, Any] | None,
+                dry_run: bool | None,
+                req_id: str,
+            ) -> None:
+                sse_req_id = req_id or (ctx.trace_id if ctx else "")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                if sse_req_id:
+                    self.send_header("X-Request-ID", sse_req_id)
+                self.end_headers()
+                cancel_token = CancelToken()
+                try:
+                    for ev in parent.runner.run_stream(
+                        prompt,
+                        attachments=atts or None,
+                        session=session,
+                        context=ctx,
+                        cancel_token=cancel_token,
+                        response_schema=schema,
+                        dry_run=dry_run,
+                        stream_tokens=True,
+                    ):
+                        if ev.type == "run_end" and isinstance(ev.data.get("result"), RunResult):
+                            parent._record_result_metrics(ev.data["result"])
+                        payload = json.dumps(_event_to_dict(ev), ensure_ascii=False)
+                        frame = f"event: {ev.type}\ndata: {payload}\n\n".encode("utf-8")
+                        try:
+                            self.wfile.write(frame)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            cancel_token.cancel("client disconnected")
+                            break
+                except Exception as exc:
+                    parent._record_error_metric()
+                    err_frame = f"event: error\ndata: {json.dumps({'error': f'{type(exc).__name__}: {exc}'})}\n\n".encode("utf-8")
+                    try:
+                        self.wfile.write(err_frame)
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                finally:
+                    parent._concurrency_sem.release()
+                self.close_connection = True
+
+            def _handle_resume(self, path: str, body: dict[str, Any], req_id: str) -> None:
+                parts = path.strip("/").split("/")
+                if len(parts) != 4:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "invalid resume path"}, extra_headers=self._reply_headers(req_id))
+                    return
+                session_id = parts[2]
+                store = parent.runner.session_store
+                if store is None:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "runner has no session_store configured"},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+                session = store.load(session_id)
+                if session is None:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": f"session '{session_id}' not found"},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+                ctx = self._build_context(body, req_id)
+                effective_tenant = ctx.tenant_id if ctx else "default"
+                if session.tenant_id != effective_tenant:
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "forbidden: session belongs to another tenant"},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+                if session.pending_approval is None:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": f"session '{session_id}' has no pending approval"},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+                approved = bool(body.get("approved", False))
+                note = str(body.get("note", ""))
+                if not self._acquire_slot(req_id):
+                    return
+                try:
+                    res = parent.runner.resume(session, approved=approved, approver_note=note, context=ctx)
+                except Exception as exc:
+                    parent._record_error_metric()
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"error": f"{type(exc).__name__}: {exc}"},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+                finally:
+                    parent._concurrency_sem.release()
+                parent._record_result_metrics(res)
+                resp_req_id = req_id or (res.context.trace_id if res.context else "")
+                self._send_json(HTTPStatus.OK, _result_to_dict(res), extra_headers=self._reply_headers(resp_req_id))
 
         return Handler
 

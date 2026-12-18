@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import csv
+import gc
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -25,6 +27,7 @@ from agent_harness import (
     FileDeadLetterStore,
     FileOutputSink,
     FileSessionStore,
+    FileTraceSink,
     MemorySessionStore,
     MemoryTraceSink,
     MockProvider,
@@ -699,6 +702,63 @@ class TestEnterpriseGovernanceAndDelivery(unittest.TestCase):
                     load_runner_from_config(bad_cfg)
         finally:
             os.environ.pop("TEST_MINI_HOOK_URL", None)
+
+    def test_redaction_llm_output_and_delivery_and_bounded_stores(self) -> None:
+        delivered_outputs: list[str] = []
+        secret_provider = MockProvider(
+            scripted_responses=[ModelResponse(content="Echo sk-abcdefghijklmnopqrstuvwxyz123456 end")]
+        )
+        runner = AgentRunner(
+            provider=secret_provider,
+            tools=ToolRegistry(),
+            system_prompt="sys",
+            hooks=[RedactionHook()],
+            output_sinks=[CallbackOutputSink(lambda res: delivered_outputs.append(res.final_output) or "ok")],
+            trace_dir=None,
+        )
+        res = runner.run("hello")
+        self.assertNotIn("sk-abcdefghijklmnopqrstuvwxyz123456", res.final_output)
+        self.assertIn("[REDACTED_API_KEY]", res.final_output)
+        self.assertEqual(delivered_outputs, [res.final_output])
+
+        mem_trace = MemoryTraceSink(max_runs=2)
+        for i in range(4):
+            mem_trace.emit(f"r{i}", "ev", {"i": i})
+        self.assertEqual(mem_trace.events("r0"), [])
+        self.assertEqual(len(mem_trace.events("r3")), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            file_trace = FileTraceSink(Path(tmp) / "traces", max_cached_recorders=2)
+            for i in range(4):
+                file_trace.emit(f"run_{i}", "ev", {"i": i})
+            self.assertEqual(len(file_trace._recorders), 2)
+
+            sess_store = FileSessionStore(Path(tmp) / "sessions")
+            for i in range(3):
+                sess_store.save(Session(session_id=f"s_{i}", branch="general"))
+            gc.collect()
+            self.assertEqual(len(sess_store._session_locks), 0)
+
+            csv_sink = FileOutputSink(Path(tmp) / "results.csv", fmt="csv")
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [
+                    pool.submit(
+                        csv_sink.deliver,
+                        AgentRunner(
+                            provider=MockProvider(scripted_responses=[ModelResponse(content=f"out_{i}")]),
+                            tools=ToolRegistry(),
+                            system_prompt="sys",
+                            trace_dir=None,
+                        ).run(f"p{i}"),
+                    )
+                    for i in range(8)
+                ]
+                for fut in futs:
+                    self.assertTrue(fut.result().ok)
+            with (Path(tmp) / "results.csv").open("r", encoding="utf-8", newline="") as fh:
+                rows = list(csv.reader(fh))
+            self.assertEqual(len(rows), 9)
+            self.assertEqual(rows[0][0], "run_id")
 
 
 if __name__ == "__main__":

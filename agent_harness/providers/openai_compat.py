@@ -22,6 +22,7 @@ class OpenAICompatProvider(BaseProvider):
         base_url: str = "https://api.openai.com/v1",
         temperature: float = 0.2,
         timeout_s: float = 60.0,
+        include_stream_usage: bool = True,
         http_post: Callable[..., dict[str, Any]] = post_json,
         http_stream: Callable[..., Iterator[tuple[str | None, str]]] = post_sse,
     ) -> None:
@@ -30,6 +31,7 @@ class OpenAICompatProvider(BaseProvider):
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         self.timeout_s = timeout_s
+        self.include_stream_usage = include_stream_usage
         self.http_post = http_post
         self.http_stream = http_stream
         self.name = f"openai_compat:{model}"
@@ -133,6 +135,8 @@ class OpenAICompatProvider(BaseProvider):
         url = f"{self.base_url}/chat/completions"
         payload = self.build_payload(messages, tools)
         payload["stream"] = True
+        if self.include_stream_usage:
+            payload["stream_options"] = {"include_usage": True}
 
         text_parts: list[str] = []
         tool_buffers: dict[int, dict[str, Any]] = {}

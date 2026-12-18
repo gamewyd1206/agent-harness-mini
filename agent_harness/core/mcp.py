@@ -24,10 +24,14 @@ class StdioMCPClient:
         cwd: str | Path | None = None,
         timeout_s: float = 15.0,
         client_name: str = "agent-harness-mini",
-        client_version: str = "1.0.1",
+        client_version: str | None = None,
     ) -> None:
         if not command:
             raise ValueError("StdioMCPClient requires a non-empty command list.")
+        if client_version is None:
+            from .. import __version__
+
+            client_version = __version__
         self.command = list(command)
         self.env = env
         self.cwd = str(cwd) if cwd is not None else None
@@ -71,10 +75,13 @@ class StdioMCPClient:
             bufsize=1,
         )
 
+        stdout = self._proc.stdout
+        if stdout is None:
+            raise RuntimeError("MCP server stdout pipe unavailable.")
+
         def _read_stdout() -> None:
-            assert self._proc is not None and self._proc.stdout is not None
             try:
-                for raw_line in self._proc.stdout:
+                for raw_line in stdout:
                     line = raw_line.strip()
                     if not line:
                         continue
@@ -100,7 +107,8 @@ class StdioMCPClient:
     def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._proc is None or self._proc.stdin is None:
             self.start()
-        assert self._proc is not None and self._proc.stdin is not None
+        if self._proc is None or self._proc.stdin is None:
+            raise RuntimeError("MCP server stdin pipe unavailable.")
 
         with self._req_lock:
             self._next_id += 1

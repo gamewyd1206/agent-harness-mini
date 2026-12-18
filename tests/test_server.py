@@ -293,6 +293,42 @@ class TestHarnessHTTPServer(unittest.TestCase):
             release.set()
             server.stop()
 
+    def test_http_server_request_id_propagation_and_timeout_config(self) -> None:
+        runner = AgentRunner(
+            provider=MockProvider(scripted_responses=[ModelResponse(content="one"), ModelResponse(content="two")]),
+            tools=ToolRegistry(),
+            system_prompt="sys",
+            trace_dir=None,
+        )
+        server = HarnessHTTPServer(runner, host="127.0.0.1", port=0, request_timeout_s=15.0)
+        self.assertEqual(server.request_timeout_s, 15.0)
+        host, port = server.start_background()
+        base = f"http://{host}:{port}"
+        try:
+            req = urllib_request.Request(
+                f"{base}/v1/runs",
+                data=b'{"prompt":"hi"}',
+                headers={"Content-Type": "application/json", "X-Request-ID": "req-trace-123"},
+                method="POST",
+            )
+            with urllib_request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.headers.get("X-Request-ID"), "req-trace-123")
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(body["context"]["trace_id"], "req-trace-123")
+
+            sse_req = urllib_request.Request(
+                f"{base}/v1/runs/stream",
+                data=b'{"prompt":"stream"}',
+                headers={"Content-Type": "application/json", "X-Request-ID": "req-sse-456"},
+                method="POST",
+            )
+            with urllib_request.urlopen(sse_req, timeout=5) as resp:
+                self.assertEqual(resp.headers.get("X-Request-ID"), "req-sse-456")
+                sse_txt = resp.read().decode("utf-8")
+            self.assertIn("req-sse-456", sse_txt)
+        finally:
+            server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
