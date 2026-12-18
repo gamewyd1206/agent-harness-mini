@@ -40,11 +40,14 @@ from agent_harness import (
     compare_reports,
     create_artifact_read_tool,
     create_subagent_tool,
+    extract_json,
     format_trace_summary,
+    get_current_context,
     make_llm_compactor,
     summarize_messages,
     tool,
     truncate_output,
+    validate_json_schema,
 )
 
 
@@ -610,6 +613,69 @@ for line in sys.stdin:
 
         diff_ok = compare_reports(base_report, base_report, min_pass_rate=1.0)
         self.assertTrue(diff_ok.gate_passed)
+
+    def test_contextvars_propagation_in_worker_and_parallel_tools(self) -> None:
+        observed: list[tuple[str, str]] = []
+
+        @tool(description="Read ambient context.")
+        def read_ambient(tag: str) -> str:
+            c = get_current_context()
+            observed.append((tag, f"{c.tenant_id}:{c.trace_id}"))
+            return c.tenant_id
+
+        reg = ToolRegistry([read_ambient])
+        direct_ctx = RunContext(tenant_id="tenant-direct", trace_id="trace-d")
+        res = reg.execute(ToolCall(id="1", name="read_ambient", arguments={"tag": "direct"}), context=direct_ctx)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.output, "tenant-direct")
+
+        runner = AgentRunner(
+            provider=MockProvider(
+                scripted_responses=[
+                    ModelResponse(
+                        tool_calls=[
+                            ToolCall(id="p1", name="read_ambient", arguments={"tag": "par1"}),
+                            ToolCall(id="p2", name="read_ambient", arguments={"tag": "par2"}),
+                        ]
+                    ),
+                    ModelResponse(content="done"),
+                ]
+            ),
+            tools=reg,
+            system_prompt="sys",
+            parallel_tools=True,
+            trace_dir=None,
+        )
+        run_ctx = RunContext(tenant_id="tenant-par", trace_id="trace-p")
+        out = runner.run("run parallel", context=run_ctx)
+        self.assertEqual(out.stopped_reason, "completed")
+        self.assertIn(("direct", "tenant-direct:trace-d"), observed)
+        self.assertIn(("par1", "tenant-par:trace-p"), observed)
+        self.assertIn(("par2", "tenant-par:trace-p"), observed)
+
+    def test_extract_json_prose_and_extended_schema_validation(self) -> None:
+        raw = 'Sure! Here is your result: {"name": "bot_1", "tags": ["a"], "note": null} Hope that helps.'
+        extracted = extract_json(raw)
+        self.assertEqual(extracted["name"], "bot_1")
+
+        schema = {
+            "type": "object",
+            "required": ["name", "tags", "note"],
+            "additionalProperties": False,
+            "properties": {
+                "name": {"type": "string", "pattern": r"^[a-z]+_\d+$"},
+                "tags": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string"}},
+                "note": {"type": ["string", "null"]},
+            },
+        }
+        self.assertEqual(validate_json_schema(extracted, schema), [])
+
+        bad = {"name": "INVALID", "tags": [], "note": 123, "extra": True}
+        errs = validate_json_schema(bad, schema)
+        self.assertTrue(any("pattern" in e for e in errs))
+        self.assertTrue(any("minItems" in e for e in errs))
+        self.assertTrue(any("expected type" in e for e in errs))
+        self.assertTrue(any("additional property" in e for e in errs))
 
 
 if __name__ == "__main__":

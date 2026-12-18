@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import contextvars
 import inspect
 import json
 import threading
 import time
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, get_args, get_origin, get_type_hints
 
-from .types import RunContext, ToolCall, ToolResult
+from .types import RunContext, ToolCall, ToolResult, reset_current_context, set_current_context
 
 if TYPE_CHECKING:
     from .storage import ArtifactStore
@@ -321,12 +322,17 @@ class ToolRegistry:
         error_box: list[BaseException] = []
 
         def _worker() -> None:
+            tok = set_current_context(context) if context is not None else None
             try:
                 result_box.append(spec.func(**call_kwargs))
             except BaseException as exc:  # noqa: BLE001
                 error_box.append(exc)
+            finally:
+                if tok is not None:
+                    reset_current_context(tok)
 
-        worker = threading.Thread(target=_worker, daemon=True)
+        ctx_snapshot = contextvars.copy_context()
+        worker = threading.Thread(target=ctx_snapshot.run, args=(_worker,), daemon=True)
         worker.start()
         worker.join(timeout=spec.timeout_s)
 

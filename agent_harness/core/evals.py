@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
+from .session import atomic_write_text
 from .trace import EvalCase
 from .types import RunResult
 
@@ -133,8 +134,7 @@ class EvalReport:
 
     def save(self, path: str | Path) -> Path:
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(target, json.dumps(self.to_dict(), ensure_ascii=False, indent=2))
         return target
 
     @classmethod

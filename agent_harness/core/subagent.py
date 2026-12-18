@@ -9,8 +9,9 @@ from typing import Annotated, Any
 from ..providers.base import BaseProvider
 from ..providers.router import CostLedger
 from .hooks import BaseHook
+from .quota import QuotaManager
 from .runner import AgentRunner
-from .storage import TraceSink
+from .storage import ArtifactStore, TraceSink
 from .tools import ToolRegistry, ToolSpec, tool
 from .types import RunContext
 
@@ -22,6 +23,7 @@ class SubagentConfig:
     max_depth: int = 2
     default_max_steps: int = 6
     max_cost_usd: float | None = None
+    max_total_tokens: int | None = None
     allowed_branches: tuple[str, ...] = ()
     inherit_hooks: bool = True
 
@@ -39,6 +41,8 @@ def create_subagent_tool(
     trace_sink: TraceSink | None = None,
     trace_dir: str | Path | None = None,
     cost_ledger: CostLedger | None = None,
+    quota_manager: QuotaManager | None = None,
+    artifact_store: ArtifactStore | None = None,
     tool_name: str = "spawn_subagent",
 ) -> ToolSpec:
     """Create a depth- and budget-bounded subagent delegation tool using an isolated context."""
@@ -98,15 +102,17 @@ def create_subagent_tool(
 
         child_runner = AgentRunner(
             provider=provider,
-            tools=ToolRegistry(preset.build_tools(ws)),
+            tools=ToolRegistry(preset.build_tools(ws), artifact_store=artifact_store),
             system_prompt=preset.system_prompt,
             branch_name=f"{preset.name}:sub",
             max_steps=effective_steps,
+            max_total_tokens=cfg.max_total_tokens,
             max_cost_usd=cfg.max_cost_usd,
             cost_ledger=cost_ledger,
             hooks=child_hooks,
             trace_sink=trace_sink,
             trace_dir=trace_dir,
+            quota_manager=quota_manager,
         )
         res = child_runner.run(task, context=child_ctx)
         return {

@@ -279,7 +279,7 @@ class WebhookOutputSink:
         for attempt in range(1, self.max_retries + 2):
             try:
                 if self.http_post is post_json:
-                    self.http_post(self.url, payload, headers, self.timeout_s, raw_body=canonical)
+                    self.http_post(self.url, payload, headers, self.timeout_s, raw_body=canonical, allow_non_json=True)
                 else:
                     self.http_post(self.url, payload, headers, self.timeout_s)
                 return DeliveryReceipt(sink_name=self.name, ok=True, target=self.url, detail="delivered", attempts=attempt)

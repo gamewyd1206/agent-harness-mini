@@ -29,6 +29,15 @@ def extract_json(text: str) -> Any:
         except json.JSONDecodeError:
             continue
 
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch in "{[":
+            try:
+                parsed, _end = decoder.raw_decode(raw, idx)
+                return parsed
+            except json.JSONDecodeError:
+                continue
+
     raise ValueError("Response does not contain valid JSON.")
 
 
@@ -58,6 +67,10 @@ def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "$") -> 
     if isinstance(expected_type, str) and not _matches_type(data, expected_type):
         errors.append(f"{path}: expected type '{expected_type}', got {type(data).__name__}")
         return errors
+    if isinstance(expected_type, (list, tuple)) and expected_type:
+        if not any(isinstance(t, str) and _matches_type(data, t) for t in expected_type):
+            errors.append(f"{path}: expected type in {list(expected_type)!r}, got {type(data).__name__}")
+            return errors
 
     if "enum" in schema and data not in schema["enum"]:
         errors.append(f"{path}: value {data!r} not in enum {schema['enum']!r}")
@@ -65,10 +78,13 @@ def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "$") -> 
     if isinstance(data, str):
         min_len = schema.get("minLength")
         max_len = schema.get("maxLength")
+        pattern = schema.get("pattern")
         if isinstance(min_len, int) and len(data) < min_len:
             errors.append(f"{path}: string length {len(data)} < minLength {min_len}")
         if isinstance(max_len, int) and len(data) > max_len:
             errors.append(f"{path}: string length {len(data)} > maxLength {max_len}")
+        if isinstance(pattern, str) and re.search(pattern, data) is None:
+            errors.append(f"{path}: string {data!r} does not match pattern {pattern!r}")
 
     if isinstance(data, (int, float)) and not isinstance(data, bool):
         minimum = schema.get("minimum")
@@ -86,10 +102,26 @@ def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "$") -> 
         for key, prop_schema in props.items():
             if key in data and isinstance(prop_schema, dict):
                 errors.extend(validate_json_schema(data[key], prop_schema, f"{path}.{key}"))
+        addl = schema.get("additionalProperties", True)
+        if addl is False:
+            for key in data:
+                if key not in props:
+                    errors.append(f"{path}.{key}: additional property not allowed")
+        elif isinstance(addl, dict):
+            for key, val in data.items():
+                if key not in props:
+                    errors.extend(validate_json_schema(val, addl, f"{path}.{key}"))
 
-    if isinstance(data, list) and isinstance(schema.get("items"), dict):
-        item_schema = schema["items"]
-        for idx, item in enumerate(data):
-            errors.extend(validate_json_schema(item, item_schema, f"{path}[{idx}]"))
+    if isinstance(data, list):
+        min_items = schema.get("minItems")
+        max_items = schema.get("maxItems")
+        if isinstance(min_items, int) and len(data) < min_items:
+            errors.append(f"{path}: array length {len(data)} < minItems {min_items}")
+        if isinstance(max_items, int) and len(data) > max_items:
+            errors.append(f"{path}: array length {len(data)} > maxItems {max_items}")
+        if isinstance(schema.get("items"), dict):
+            item_schema = schema["items"]
+            for idx, item in enumerate(data):
+                errors.extend(validate_json_schema(item, item_schema, f"{path}[{idx}]"))
 
     return errors

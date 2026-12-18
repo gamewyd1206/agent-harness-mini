@@ -8,7 +8,7 @@ from typing import Any, Callable, Iterator
 
 from ..core.tools import ToolSpec
 from ..core.types import Message, ModelResponse, ToolCall, Usage
-from .base import BaseProvider, post_json, post_sse
+from .base import BaseProvider, ProviderHTTPError, post_json, post_sse
 
 
 class OpenAICompatProvider(BaseProvider):
@@ -87,7 +87,12 @@ class OpenAICompatProvider(BaseProvider):
         return payload
 
     def parse_response(self, data: dict[str, Any]) -> ModelResponse:
-        choice = data["choices"][0]
+        if data.get("error"):
+            raise ProviderHTTPError(500, f"{self.base_url}/chat/completions", str(data["error"]))
+        choices = data.get("choices") or []
+        if not choices:
+            raise ProviderHTTPError(500, f"{self.base_url}/chat/completions", "Response missing choices")
+        choice = choices[0]
         msg = choice["message"]
         tool_calls: list[ToolCall] = []
 
@@ -150,6 +155,8 @@ class OpenAICompatProvider(BaseProvider):
             if stripped == "[DONE]":
                 break
             chunk = json.loads(stripped)
+            if chunk.get("error"):
+                raise ProviderHTTPError(500, url, str(chunk["error"]))
             if chunk.get("usage"):
                 u = chunk["usage"]
                 usage = Usage(

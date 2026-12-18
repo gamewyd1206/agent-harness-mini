@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+import io
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
+
+from agent_harness.providers.base import _parse_retry_after, post_sse
 
 from agent_harness import (
     AgentRunner,
@@ -425,6 +431,55 @@ class TestProviders(unittest.TestCase):
         for idx in range(4):
             router.generate([Message(role="user", content=str(idx))], [])
         self.assertEqual(len(router.fallback_events), 2)
+
+    def test_retry_after_http_date_sse_spacing_and_provider_error_frames(self) -> None:
+        self.assertEqual(_parse_retry_after({"Retry-After": "2.5"}), 2.5)
+        future_dt = datetime.now(timezone.utc) + timedelta(seconds=10)
+        parsed_sec = _parse_retry_after({"Retry-After": format_datetime(future_dt)})
+        self.assertIsNotNone(parsed_sec)
+        self.assertGreater(parsed_sec, 0.0)
+        self.assertLessEqual(parsed_sec, 12.0)
+
+        # W3C SSE spec strips only a single leading space after 'data:'
+        class _FakeSSEResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        raw_sse = b"data:   indented\n\ndata:second\n\n"
+        with mock.patch("urllib.request.urlopen", return_value=_FakeSSEResp(raw_sse)):
+            events = list(post_sse("https://example.com/sse", {}, {}))
+        self.assertEqual(events, [(None, "  indented"), (None, "second")])
+
+        # Anthropic overloaded_error stream event -> retryable HTTP 529
+        def fake_ant_err(url, payload, headers, timeout_s):
+            yield "error", json.dumps({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
+
+        ant = AnthropicProvider(api_key="k", http_stream=fake_ant_err)
+        with self.assertRaises(ProviderHTTPError) as ant_ctx:
+            list(ant.generate_stream([Message(role="user", content="hi")], []))
+        self.assertEqual(ant_ctx.exception.status_code, 529)
+        self.assertTrue(ant_ctx.exception.retryable)
+
+        # OpenAI & Gemini SSE embedded errors -> ProviderHTTPError
+        oai = OpenAICompatProvider(
+            model="gpt-4o",
+            api_key="k",
+            http_stream=lambda *a: iter([(None, json.dumps({"error": {"message": "bad upstream"}}))]),
+        )
+        with self.assertRaises(ProviderHTTPError):
+            list(oai.generate_stream([Message(role="user", content="hi")], []))
+
+        gem = GeminiProvider(
+            model="gemini-2.5-flash",
+            api_key="k",
+            http_stream=lambda *a: iter([(None, json.dumps({"error": {"code": 503, "message": "unavailable"}}))]),
+        )
+        with self.assertRaises(ProviderHTTPError) as gem_ctx:
+            list(gem.generate_stream([Message(role="user", content="hi")], []))
+        self.assertEqual(gem_ctx.exception.status_code, 503)
 
 
 if __name__ == "__main__":

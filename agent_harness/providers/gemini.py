@@ -8,7 +8,7 @@ from typing import Any, Callable, Iterator
 
 from ..core.tools import ToolSpec
 from ..core.types import Message, ModelResponse, ToolCall, Usage
-from .base import BaseProvider, post_json, post_sse
+from .base import BaseProvider, ProviderHTTPError, post_json, post_sse
 
 
 class GeminiProvider(BaseProvider):
@@ -86,7 +86,22 @@ class GeminiProvider(BaseProvider):
             payload["tools"] = [{"functionDeclarations": [t.to_gemini_schema() for t in tools]}]
         return payload
 
+    @staticmethod
+    def _error_status(err: Any) -> int:
+        if isinstance(err, dict):
+            code = err.get("code")
+            if isinstance(code, int) and 100 <= code <= 599:
+                return code
+        return 500
+
     def parse_response(self, data: dict[str, Any]) -> ModelResponse:
+        if data.get("error"):
+            err = data["error"]
+            raise ProviderHTTPError(
+                self._error_status(err),
+                f"{self.base_url}/models/{self.model}:generateContent",
+                str(err),
+            )
         cand = (data.get("candidates") or [{}])[0]
         parts = cand.get("content", {}).get("parts", [])
         texts: list[str] = []
@@ -148,6 +163,9 @@ class GeminiProvider(BaseProvider):
             if not stripped or stripped == "[DONE]":
                 continue
             chunk = json.loads(stripped)
+            if chunk.get("error"):
+                err = chunk["error"]
+                raise ProviderHTTPError(self._error_status(err), url, str(err))
             if chunk.get("usageMetadata"):
                 u = chunk["usageMetadata"]
                 usage = Usage(

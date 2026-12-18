@@ -8,7 +8,7 @@ from typing import Any, Callable, Iterator
 
 from ..core.tools import ToolSpec
 from ..core.types import Message, ModelResponse, ToolCall, Usage
-from .base import BaseProvider, post_json, post_sse
+from .base import BaseProvider, ProviderHTTPError, post_json, post_sse
 
 
 class AnthropicProvider(BaseProvider):
@@ -210,6 +210,11 @@ class AnthropicProvider(BaseProvider):
                 u = data.get("usage") or {}
                 if "output_tokens" in u:
                     comp_t = int(u.get("output_tokens", 0))
+            elif ev == "error":
+                err = data.get("error") or {}
+                err_type = str(err.get("type") or "")
+                status = 529 if err_type == "overloaded_error" else (429 if err_type == "rate_limit_error" else 500)
+                raise ProviderHTTPError(status, url, str(err.get("message") or data))
 
         tool_calls: list[ToolCall] = []
         for _idx, blk in sorted(blocks_by_idx.items()):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Annotated, Iterable
 
 from .tools import ToolSpec, tool
@@ -60,13 +61,15 @@ class SkillRegistry:
     """Discovers SKILL.md files and exposes a compact index + on-demand loader tool."""
 
     def __init__(self, skills: list[Skill] | None = None) -> None:
+        self._lock = threading.RLock()
         self._skills: dict[str, Skill] = {}
         if skills:
             for sk in skills:
                 self.register(sk)
 
     def register(self, skill: Skill) -> Skill:
-        self._skills[skill.name] = skill
+        with self._lock:
+            self._skills[skill.name] = skill
         return skill
 
     def discover(self, directories: Iterable[str | Path] | str | Path) -> list[Skill]:
@@ -92,32 +95,37 @@ class SkillRegistry:
         return discovered
 
     def get(self, name: str) -> Skill | None:
-        return self._skills.get(name)
+        with self._lock:
+            return self._skills.get(name)
 
     def list_skills(self) -> list[Skill]:
-        return list(self._skills.values())
+        with self._lock:
+            return list(self._skills.values())
 
     def names(self) -> list[str]:
-        return list(self._skills.keys())
+        with self._lock:
+            return list(self._skills.keys())
 
     def load_body(self, name: str) -> str:
-        skill = self._skills.get(name)
-        if skill is None:
-            raise KeyError(f"Unknown skill '{name}'. Available: {', '.join(self.names())}")
-        if not skill.body and skill.path is not None:
-            text = skill.path.read_text(encoding="utf-8")
-            _, _, body = _parse_skill_markdown(text, skill.name)
-            skill.body = body
-        return skill.body
+        with self._lock:
+            skill = self._skills.get(name)
+            if skill is None:
+                raise KeyError(f"Unknown skill '{name}'. Available: {', '.join(self._skills.keys())}")
+            if not skill.body and skill.path is not None:
+                text = skill.path.read_text(encoding="utf-8")
+                _, _, body = _parse_skill_markdown(text, skill.name)
+                skill.body = body
+            return skill.body
 
     def prompt_index(self) -> str:
-        if not self._skills:
-            return ""
-        lines = ["<available_skills>"]
-        for skill in self._skills.values():
-            lines.append(f"- {skill.name}: {skill.description}")
-        lines.append("</available_skills>")
-        return "\n".join(lines)
+        with self._lock:
+            if not self._skills:
+                return ""
+            lines = ["<available_skills>"]
+            for skill in self._skills.values():
+                lines.append(f"- {skill.name}: {skill.description}")
+            lines.append("</available_skills>")
+            return "\n".join(lines)
 
     def build_tool(self, tool_name: str = "load_skill") -> ToolSpec:
         registry = self

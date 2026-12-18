@@ -42,11 +42,13 @@ from agent_harness import (
     RedactionHook,
     RunContext,
     Session,
+    SubagentConfig,
     ToolCall,
     ToolRegistry,
     Usage,
     WebhookOutputSink,
     create_provider,
+    create_subagent_tool,
     dingtalk_webhook_sink,
     evaluate_case,
     feishu_webhook_sink,
@@ -759,6 +761,84 @@ class TestEnterpriseGovernanceAndDelivery(unittest.TestCase):
                 rows = list(csv.reader(fh))
             self.assertEqual(len(rows), 9)
             self.assertEqual(rows[0][0], "run_id")
+
+    def test_webhook_204_plain_text_and_subagent_quota_and_provider_list(self) -> None:
+        class WebhookHandler(BaseHTTPRequestHandler):
+            count = 0
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                WebhookHandler.count += 1
+                if WebhookHandler.count == 1:
+                    self.send_response(204)
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+        srv = HTTPServer(("127.0.0.1", 0), WebhookHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            sink = WebhookOutputSink(f"http://127.0.0.1:{port}/hook", max_retries=0)
+            runner = AgentRunner(
+                provider=MockProvider(scripted_responses=[ModelResponse(content="r1"), ModelResponse(content="r2")]),
+                tools=ToolRegistry(),
+                system_prompt="sys",
+                output_sinks=[sink],
+                trace_dir=None,
+            )
+            res1 = runner.run("p1")
+            res2 = runner.run("p2")
+            self.assertTrue(res1.deliveries[0].ok)
+            self.assertTrue(res2.deliveries[0].ok)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Subagent inherits QuotaManager and blocks once parent already used RPM quota
+        qm = QuotaManager(default_rule=QuotaRule(max_requests_per_minute=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            sub_tool = create_subagent_tool(
+                MockProvider(scripted_responses=[ModelResponse(content="child")]),
+                workspace=tmp,
+                config=SubagentConfig(max_depth=1, allowed_branches=("general",)),
+                quota_manager=qm,
+                trace_dir=None,
+            )
+            parent = AgentRunner(
+                provider=MockProvider(
+                    scripted_responses=[
+                        ModelResponse(tool_calls=[ToolCall(id="1", name="spawn_subagent", arguments={"task": "sub"})]),
+                        ModelResponse(content="done"),
+                    ]
+                ),
+                tools=ToolRegistry([sub_tool]),
+                system_prompt="sys",
+                quota_manager=qm,
+                trace_dir=None,
+            )
+            out = parent.run("go", context=RunContext(tenant_id="t-quota"))
+            tool_msg = next(m for m in out.messages if m.role == "tool")
+            self.assertIn("quota_exceeded", tool_msg.content)
+
+            # Declarative config allows dict items inside router providers list
+            cfg_runner = load_runner_from_config(
+                {
+                    "branch": "general",
+                    "workspace": tmp,
+                    "provider": {"providers": [{"spec": "mock"}, "mock"]},
+                    "trace_dir": None,
+                }
+            )
+            self.assertEqual(cfg_runner.run("hi").stopped_reason, "completed")
 
 
 if __name__ == "__main__":

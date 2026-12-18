@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import json
 from pathlib import Path
 import threading
@@ -215,7 +216,7 @@ class AgentRunner:
             results_by_idx: dict[int, ToolResult] = {}
             if allowed:
                 with ThreadPoolExecutor(max_workers=min(4, len(allowed))) as pool:
-                    futs = {i: pool.submit(_exec, calls[i]) for i in allowed}
+                    futs = {i: pool.submit(contextvars.copy_context().run, _exec, calls[i]) for i in allowed}
                     results_by_idx = {i: fut.result() for i, fut in futs.items()}
             for i, call in enumerate(calls):
                 res = results_by_idx[i] if decisions[i].allow else _blocked(call, decisions[i])
@@ -601,7 +602,7 @@ class AgentRunner:
             finally:
                 loop.call_soon_threadsafe(q.put_nowait, None)
 
-        threading.Thread(target=_produce, daemon=True).start()
+        threading.Thread(target=contextvars.copy_context().run, args=(_produce,), daemon=True).start()
         while True:
             item = await q.get()
             if item is None:

@@ -53,11 +53,11 @@ def _build_provider(cfg: Any):
     if isinstance(cfg, str):
         return create_provider(cfg)
     if isinstance(cfg, list):
-        return ProviderRouter([create_provider(spec) for spec in cfg])
+        return ProviderRouter([_build_provider(item) for item in cfg])
     if isinstance(cfg, dict):
         if "providers" in cfg:
             return ProviderRouter(
-                [create_provider(spec) for spec in cfg["providers"]],
+                [_build_provider(item) for item in cfg["providers"]],
                 failure_threshold=int(cfg.get("failure_threshold", 3)),
                 cooldown_s=float(cfg.get("cooldown_s", 30.0)),
             )
@@ -179,16 +179,26 @@ def load_runner_from_config(config: dict[str, Any] | str | Path) -> AgentRunner:
         ]
         hooks.append(PolicyHook(rules, require_approval_for_dangerous=bool(policy_cfg.get("require_approval_for_dangerous", True))))
 
+    quota_manager = _build_quota(cfg.get("quota"))
     subagent_cfg = cfg.get("subagent")
     if isinstance(subagent_cfg, dict) and subagent_cfg.get("enabled", True):
         sub_conf = SubagentConfig(
             max_depth=int(subagent_cfg.get("max_depth", 2)),
             default_max_steps=int(subagent_cfg.get("default_max_steps", 6)),
             max_cost_usd=subagent_cfg.get("max_cost_usd"),
+            max_total_tokens=subagent_cfg.get("max_total_tokens"),
             allowed_branches=tuple(subagent_cfg.get("allowed_branches") or ()),
         )
         tools_list.append(
-            create_subagent_tool(provider, workspace=workspace, config=sub_conf, hooks=hooks, trace_dir=trace_dir)
+            create_subagent_tool(
+                provider,
+                workspace=workspace,
+                config=sub_conf,
+                hooks=hooks,
+                trace_dir=trace_dir,
+                quota_manager=quota_manager,
+                artifact_store=artifact_store,
+            )
         )
 
     registry = ToolRegistry(tools_list, artifact_store=artifact_store)
@@ -201,7 +211,6 @@ def load_runner_from_config(config: dict[str, Any] | str | Path) -> AgentRunner:
     else:
         compactor = None
 
-    quota_manager = _build_quota(cfg.get("quota"))
     pipeline = _build_output_pipeline(cfg.get("output_sinks"), dlq_dir)
 
     return AgentRunner(

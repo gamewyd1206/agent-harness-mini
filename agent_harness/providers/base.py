@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 from typing import Any, Iterator
 from urllib import error, request
@@ -14,7 +16,7 @@ from ..core.types import Message, ModelResponse
 class ProviderHTTPError(RuntimeError):
     """HTTP error raised by provider endpoints with retryability metadata."""
 
-    RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+    RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
 
     def __init__(
         self,
@@ -40,11 +42,18 @@ def _parse_retry_after(headers: Any) -> float | None:
     raw = headers.get("Retry-After")
     if not raw:
         return None
+    text = str(raw).strip()
     try:
-        val = float(str(raw).strip())
+        val = float(text)
         return val if val >= 0 else None
     except ValueError:
-        return None
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
 
 
 def post_json(
@@ -54,13 +63,23 @@ def post_json(
     timeout_s: float = 60.0,
     *,
     raw_body: bytes | None = None,
+    allow_non_json: bool = False,
 ) -> dict[str, Any]:
     """Minimal stdlib HTTP POST returning decoded JSON."""
     body = raw_body if raw_body is not None else json.dumps(payload).encode("utf-8")
     req = request.Request(url, data=body, headers=headers, method="POST")
     try:
         with request.urlopen(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw_text = resp.read().decode("utf-8", errors="replace")
+            if not allow_non_json:
+                return json.loads(raw_text)
+            if not raw_text.strip():
+                return {}
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError:
+                return {"raw": raw_text}
+            return parsed if isinstance(parsed, dict) else {"data": parsed}
     except error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         retry_after = _parse_retry_after(exc.headers)
@@ -94,7 +113,8 @@ def post_sse(
                 if line.startswith("event:"):
                     event_name = line[6:].strip()
                 elif line.startswith("data:"):
-                    data_lines.append(line[5:].lstrip())
+                    val = line[5:]
+                    data_lines.append(val[1:] if val.startswith(" ") else val)
             if data_lines:
                 yield event_name, "\n".join(data_lines)
     except error.HTTPError as exc:
