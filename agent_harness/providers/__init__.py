@@ -1,8 +1,8 @@
 """Multi-provider adapters."""
 
 from .anthropic import AnthropicProvider
-from .base import BaseProvider
-from .factory import create_provider
+from .base import BaseProvider, ProviderHTTPError
+from .factory import create_provider, load_dotenv
 from .gemini import GeminiProvider
 from .mock import MockProvider
 from .openai_compat import OpenAICompatProvider
@@ -13,5 +13,7 @@ __all__ = [
     "GeminiProvider",
     "MockProvider",
     "OpenAICompatProvider",
+    "ProviderHTTPError",
     "create_provider",
+    "load_dotenv",
 ]

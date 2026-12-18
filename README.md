@@ -25,7 +25,7 @@ agent_harness/
 | 分支名 | 适用场景 | 内置核心能力 |
 | :--- | :--- | :--- |
 | `general` | 通用任务 | 任务清单拆解、安全数学计算、时间查询、临时便签 |
-| `coding` | 编码开发 | 工作区文件读写、代码检索、带人工确认（HITL）的命令执行 |
+| `coding` | 编码开发 | 工作区按行号读取、精准局部编辑（`edit_file`）、代码检索、带人工确认（HITL）的命令执行 |
 | `design` | 设计与 UX | WCAG 2.1 色彩对比度计算、Design Token 管理、线框结构导出 |
 | `creative` | 创意与写作 | 设定集/世界观管理、剧情节拍大纲、禁用词与篇幅校验 |
 | `research` | 调研与研究 | 来源卡片记录、证据归集、带引用列表的 Markdown 简报导出 |
@@ -49,7 +49,7 @@ python examples/quickstart.py
 
 ### 2. 命令行调用真实模型
 
-配置对应的环境变量（参考 `.env.example`），然后一行命令切换模型与分支：
+在项目根目录创建 `.env`（参考 `.env.example`，CLI 会自动加载），然后一行命令切换模型、分支与多轮会话：
 
 ```bash
 # 查看全部场景分支
@@ -58,8 +58,11 @@ python -m agent_harness --list-branches
 # 使用 DeepSeek 运行编码分支
 python -m agent_harness --branch coding --provider deepseek:deepseek-chat "检查当前目录结构并总结"
 
-# 使用 Gemini 运行研究分支
-python -m agent_harness --branch research --provider gemini:gemini-2.5-flash "整理轻量 Agent Harness 的核心设计要点"
+# 启动多轮交互式对话并持久化会话（Ctrl+C 或输入 exit 退出）
+python -m agent_harness --branch coding --provider deepseek:deepseek-chat --session traces/dev.session.jsonl --interactive
+
+# 限制单次运行的 Token 预算并启用事件回调（Python API）
+python -m agent_harness --branch research --provider gemini:gemini-2.5-flash --max-tokens 16000 "整理轻量 Agent Harness 的核心设计要点"
 
 # 使用 Claude 运行设计分支
 python -m agent_harness --branch design --provider anthropic:claude-sonnet-4-20250514 "校验 #1E293B 与 #F8FAFC 的对比度"
@@ -68,14 +71,22 @@ python -m agent_harness --branch design --provider anthropic:claude-sonnet-4-202
 python -m agent_harness --replay traces/<run_id>.jsonl
 ```
 
-### 3. Python 代码集成
+### 3. 核心工程保障（v0.2）
+
+- **多模型协议严谨兼容**：自动合并 Anthropic 连续 `tool_result` 与 Gemini 连续 `functionResponse`，透传 Gemini `thoughtSignature`，可选开启 Anthropic `enable_prompt_caching`。
+- **上下文保护与输出截断**：裁剪历史时始终保留 System Prompt 与首条用户任务，原子级丢弃整组 `tool_calls/tool_result`；超长工具输出自动头尾截断防撑爆窗口。
+- **非阻塞超时与智能重试**：工具超时立即返回不阻塞主线程；仅对 `408/429/5xx` 与瞬断网络错误做退避重试并尊重 `Retry-After`，`400/401/403` 立即报错。
+- **只读工具并发 + 会话持久化**：同一轮多个只读工具自动并发执行并保序返回；支持 `Session` JSONL 多轮续跑与 `on_event` 实时事件流回调。
+
+### 4. Python 代码集成
 
 ```python
-from agent_harness import create_provider, get_branch, tool
+from agent_harness import Session, create_provider, get_branch
 
 provider = create_provider("deepseek:deepseek-chat")
-runner = get_branch("design").create_runner(provider=provider, workspace="./work")
-result = runner.run("帮我校验主色 #0F172A 与背景 #FFFFFF 的可读性并记录为 token")
+runner = get_branch("design").create_runner(provider=provider, workspace="./work", max_total_tokens=20000)
+session = Session(branch="design")
+result = runner.run("帮我校验主色 #0F172A 与背景 #FFFFFF 的可读性并记录为 token", session=session, on_event=print)
 print(result.final_output)
 ```
 

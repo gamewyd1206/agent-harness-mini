@@ -31,6 +31,7 @@ class BranchPreset:
         extra_hooks: list[BaseHook] | None = None,
         trace_dir: str | Path | None = "traces",
         max_steps: int | None = None,
+        max_total_tokens: int | None = None,
     ) -> AgentRunner:
         ws = Path(workspace).resolve()
         ws.mkdir(parents=True, exist_ok=True)
@@ -44,6 +45,7 @@ class BranchPreset:
             system_prompt=self.system_prompt,
             branch_name=self.name,
             max_steps=max_steps or self.default_max_steps,
+            max_total_tokens=max_total_tokens,
             hooks=hooks,
             trace_dir=trace_dir,
         )

@@ -13,12 +13,22 @@ def estimate_tokens(text: str) -> int:
 
 
 class ContextManager:
-    """Maintains system prompt and trims oldest turns when over token budget."""
+    """Maintains system prompt + initial user task and trims middle turns when over token budget."""
 
-    def __init__(self, system_prompt: str, max_tokens: int = 12000) -> None:
+    def __init__(
+        self,
+        system_prompt: str,
+        max_tokens: int = 12000,
+        initial_messages: list[Message] | None = None,
+    ) -> None:
         self.system_prompt = system_prompt
         self.max_tokens = max_tokens
         self._messages: list[Message] = [Message(role="system", content=system_prompt)]
+        if initial_messages:
+            for msg in initial_messages:
+                if msg.role != "system":
+                    self._messages.append(msg)
+            self.trim()
 
     def add(self, message: Message) -> None:
         self._messages.append(message)
@@ -36,11 +46,17 @@ class ContextManager:
         return total
 
     def trim(self) -> None:
-        """Drop oldest non-system messages while keeping the latest user/tool state intact."""
-        while len(self._messages) > 2 and self.current_token_estimate() > self.max_tokens:
-            # Always keep index 0 (system prompt)
-            removed = self._messages.pop(1)
-            # If we removed an assistant message with tool calls, also drop orphaned tool outputs
+        """Drop oldest middle turns while keeping system prompt, first user prompt, and latest turn intact."""
+        first_user_idx = next((i for i, m in enumerate(self._messages) if m.role == "user"), None)
+        protected_end = first_user_idx if first_user_idx is not None else 0
+
+        while len(self._messages) > protected_end + 2 and self.current_token_estimate() > self.max_tokens:
+            drop_idx = protected_end + 1
+            removed = self._messages.pop(drop_idx)
+            # If we removed an assistant message with tool calls, drop its tool outputs atomically
             if removed.role == "assistant" and removed.tool_calls:
-                while len(self._messages) > 2 and self._messages[1].role == "tool":
-                    self._messages.pop(1)
+                while len(self._messages) > protected_end + 1 and self._messages[drop_idx].role == "tool":
+                    self._messages.pop(drop_idx)
+            # Never leave an orphaned tool message at the trim boundary
+            while len(self._messages) > protected_end + 1 and self._messages[drop_idx].role == "tool":
+                self._messages.pop(drop_idx)

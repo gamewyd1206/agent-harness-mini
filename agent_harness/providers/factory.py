@@ -3,12 +3,41 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from .anthropic import AnthropicProvider
 from .base import BaseProvider
 from .gemini import GeminiProvider
 from .mock import MockProvider
 from .openai_compat import OpenAICompatProvider
+
+
+def load_dotenv(path: str | Path = ".env", *, override: bool = False) -> dict[str, str]:
+    """Zero-dependency .env parser that populates os.environ."""
+    env_path = Path(path)
+    if not env_path.is_file():
+        return {}
+
+    loaded: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+            val = val[1:-1]
+        loaded[key] = val
+        if override or key not in os.environ:
+            os.environ[key] = val
+    return loaded
 
 
 _OPENAI_COMPAT_PRESETS: dict[str, tuple[str, str]] = {

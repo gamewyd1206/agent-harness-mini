@@ -29,6 +29,13 @@ class GeminiProvider(BaseProvider):
         self.http_post = http_post
         self.name = f"gemini:{model}"
 
+    @staticmethod
+    def _append_user_parts(contents: list[dict[str, Any]], new_parts: list[dict[str, Any]]) -> None:
+        if contents and contents[-1]["role"] == "user":
+            contents[-1]["parts"].extend(new_parts)
+        else:
+            contents.append({"role": "user", "parts": new_parts})
+
     def build_payload(self, messages: list[Message], tools: list[ToolSpec]) -> dict[str, Any]:
         system_parts: list[str] = []
         contents: list[dict[str, Any]] = []
@@ -41,24 +48,25 @@ class GeminiProvider(BaseProvider):
                 if msg.content:
                     parts.append({"text": msg.content})
                 for tc in msg.tool_calls:
-                    parts.append({"functionCall": {"name": tc.name, "args": tc.arguments}})
+                    part: dict[str, Any] = {"functionCall": {"name": tc.name, "args": tc.arguments}}
+                    if "thought_signature" in tc.metadata:
+                        part["thoughtSignature"] = tc.metadata["thought_signature"]
+                    parts.append(part)
                 contents.append({"role": "model", "parts": parts or [{"text": ""}]})
             elif msg.role == "tool":
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "functionResponse": {
-                                    "name": msg.name or "tool",
-                                    "response": {"result": msg.content},
-                                }
+                self._append_user_parts(
+                    contents,
+                    [
+                        {
+                            "functionResponse": {
+                                "name": msg.name or "tool",
+                                "response": {"result": msg.content},
                             }
-                        ],
-                    }
+                        }
+                    ],
                 )
             else:
-                contents.append({"role": "user", "parts": [{"text": msg.content}]})
+                self._append_user_parts(contents, [{"text": msg.content}])
 
         payload: dict[str, Any] = {"contents": contents}
         if system_parts:
@@ -78,11 +86,15 @@ class GeminiProvider(BaseProvider):
                 texts.append(part["text"])
             elif "functionCall" in part:
                 fc = part["functionCall"]
+                metadata: dict[str, Any] = {}
+                if part.get("thoughtSignature"):
+                    metadata["thought_signature"] = part["thoughtSignature"]
                 tool_calls.append(
                     ToolCall(
-                        id=f"gemini_call_{len(tool_calls) + 1}",
+                        id=fc.get("id") or f"gemini_call_{len(tool_calls) + 1}",
                         name=fc["name"],
                         arguments=fc.get("args") or {},
+                        metadata=metadata,
                     )
                 )
 

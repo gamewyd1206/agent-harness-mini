@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 import inspect
 import json
+import threading
 import time
-from typing import Any, Callable, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Callable, Literal, get_args, get_origin, get_type_hints
 
 from .types import ToolCall, ToolResult
 
@@ -22,10 +22,32 @@ _PYTHON_TYPE_TO_JSON: dict[Any, str] = {
 }
 
 
+def _infer_literal_type(values: list[Any]) -> str:
+    if not values:
+        return "string"
+    if all(isinstance(v, bool) for v in values):
+        return "boolean"
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+        return "integer"
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+        return "number"
+    return "string"
+
+
 def _annotation_to_schema(annotation: Any) -> dict[str, Any]:
     if annotation is inspect._empty or annotation is Any:
         return {"type": "string"}
     origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        schema = _annotation_to_schema(args[0]) if args else {"type": "string"}
+        desc = next((meta for meta in args[1:] if isinstance(meta, str) and meta.strip()), None)
+        if desc:
+            schema["description"] = desc.strip()
+        return schema
+    if origin is Literal:
+        values = list(get_args(annotation))
+        return {"type": _infer_literal_type(values), "enum": values}
     if origin is list:
         args = get_args(annotation)
         item_schema = _annotation_to_schema(args[0]) if args else {"type": "string"}
@@ -41,10 +63,48 @@ def _annotation_to_schema(annotation: Any) -> dict[str, Any]:
     return {"type": json_type}
 
 
+def truncate_output(text: str, max_chars: int) -> str:
+    """Smart head+tail truncation keeping the beginning and end of large tool outputs."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    if max_chars < 80:
+        return text[:max_chars]
+
+    # Reserve up to ~48 chars for marker so final output stays within max_chars
+    approx_dropped = len(text) - max_chars
+    marker_len = len(f"\n... [truncated {approx_dropped} chars] ...\n") + 4
+    usable = max(20, max_chars - marker_len)
+    head_len = int(usable * 0.7)
+    tail_len = usable - head_len
+    dropped = len(text) - head_len - tail_len
+    marker = f"\n... [truncated {dropped} chars] ...\n"
+    return text[:head_len] + marker + (text[-tail_len:] if tail_len > 0 else "")
+
+
+def _validate_arguments(func: Callable[..., Any], args: dict[str, Any]) -> str | None:
+    sig = inspect.signature(func)
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if not accepts_kwargs:
+        unexpected = [k for k in args if k not in sig.parameters]
+        if unexpected:
+            return f"unexpected argument(s): {', '.join(unexpected)}"
+
+    missing = [
+        name
+        for name, param in sig.parameters.items()
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        and param.default is inspect._empty
+        and name not in args
+    ]
+    if missing:
+        return f"missing required argument(s): {', '.join(missing)}"
+    return None
+
+
 def build_tool_schema(func: Callable[..., Any]) -> dict[str, Any]:
     sig = inspect.signature(func)
     try:
-        hints = get_type_hints(func)
+        hints = get_type_hints(func, include_extras=True)
     except Exception:
         hints = {}
 
@@ -128,10 +188,11 @@ def tool(
 
 
 class ToolRegistry:
-    """Stores and executes tools with timeout & exception isolation."""
+    """Stores and executes tools with validation, non-blocking timeout, truncation, and exception isolation."""
 
-    def __init__(self, tools: list[ToolSpec] | None = None) -> None:
+    def __init__(self, tools: list[ToolSpec] | None = None, *, max_output_chars: int = 12000) -> None:
         self._tools: dict[str, ToolSpec] = {}
+        self.max_output_chars = max_output_chars
         if tools:
             for spec in tools:
                 self.register(spec)
@@ -163,27 +224,40 @@ class ToolRegistry:
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
 
-        args = call.arguments if isinstance(call.arguments, dict) else {}
-
-        def _invoke() -> Any:
-            return spec.func(**args)
-
-        try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(_invoke)
-                raw_out = future.result(timeout=spec.timeout_s)
-            if isinstance(raw_out, (dict, list)):
-                text_out = json.dumps(raw_out, ensure_ascii=False, indent=2)
-            else:
-                text_out = str(raw_out)
+        if not isinstance(call.arguments, dict):
             return ToolResult(
                 tool_call_id=call.id,
                 name=call.name,
-                output=text_out,
-                ok=True,
+                output=f"Error: Invalid arguments for '{call.name}': expected JSON object.",
+                ok=False,
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
-        except FuturesTimeoutError:
+
+        args = call.arguments
+        validation_err = _validate_arguments(spec.func, args)
+        if validation_err is not None:
+            return ToolResult(
+                tool_call_id=call.id,
+                name=call.name,
+                output=f"Error: Invalid arguments for '{call.name}': {validation_err}",
+                ok=False,
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+            )
+
+        result_box: list[Any] = []
+        error_box: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                result_box.append(spec.func(**args))
+            except BaseException as exc:  # noqa: BLE001
+                error_box.append(exc)
+
+        worker = threading.Thread(target=_worker, daemon=True)
+        worker.start()
+        worker.join(timeout=spec.timeout_s)
+
+        if worker.is_alive():
             return ToolResult(
                 tool_call_id=call.id,
                 name=call.name,
@@ -191,7 +265,9 @@ class ToolRegistry:
                 ok=False,
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
-        except Exception as exc:
+
+        if error_box:
+            exc = error_box[0]
             return ToolResult(
                 tool_call_id=call.id,
                 name=call.name,
@@ -199,3 +275,17 @@ class ToolRegistry:
                 ok=False,
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
+
+        raw_out = result_box[0] if result_box else ""
+        if isinstance(raw_out, (dict, list)):
+            text_out = json.dumps(raw_out, ensure_ascii=False, indent=2)
+        else:
+            text_out = str(raw_out)
+        text_out = truncate_output(text_out, self.max_output_chars)
+        return ToolResult(
+            tool_call_id=call.id,
+            name=call.name,
+            output=text_out,
+            ok=True,
+            duration_ms=(time.perf_counter() - start) * 1000.0,
+        )

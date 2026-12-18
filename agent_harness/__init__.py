@@ -9,9 +9,11 @@ from .core import (
     ContextManager,
     EvalCase,
     EvalOutcome,
+    Event,
     Message,
     ModelResponse,
     RunResult,
+    Session,
     ToolCall,
     ToolRegistry,
     ToolResult,
@@ -21,6 +23,7 @@ from .core import (
     evaluate_case,
     format_trace_summary,
     tool,
+    truncate_output,
 )
 from .providers import (
     AnthropicProvider,
@@ -28,10 +31,12 @@ from .providers import (
     GeminiProvider,
     MockProvider,
     OpenAICompatProvider,
+    ProviderHTTPError,
     create_provider,
+    load_dotenv,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AgentRunner",
@@ -45,12 +50,15 @@ __all__ = [
     "ContextManager",
     "EvalCase",
     "EvalOutcome",
+    "Event",
     "GeminiProvider",
     "Message",
     "MockProvider",
     "ModelResponse",
     "OpenAICompatProvider",
+    "ProviderHTTPError",
     "RunResult",
+    "Session",
     "ToolCall",
     "ToolRegistry",
     "ToolResult",
@@ -63,5 +71,7 @@ __all__ = [
     "format_trace_summary",
     "get_branch",
     "list_branches",
+    "load_dotenv",
     "tool",
+    "truncate_output",
 ]

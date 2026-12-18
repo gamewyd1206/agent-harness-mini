@@ -11,6 +11,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -24,15 +25,37 @@ class Message:
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"role": self.role, "content": self.content}
         if self.tool_calls:
-            data["tool_calls"] = [
-                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                for tc in self.tool_calls
-            ]
+            serialized_calls: list[dict[str, Any]] = []
+            for tc in self.tool_calls:
+                item: dict[str, Any] = {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                if tc.metadata:
+                    item["metadata"] = tc.metadata
+                serialized_calls.append(item)
+            data["tool_calls"] = serialized_calls
         if self.tool_call_id:
             data["tool_call_id"] = self.tool_call_id
         if self.name:
             data["name"] = self.name
         return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Message":
+        calls = [
+            ToolCall(
+                id=tc["id"],
+                name=tc["name"],
+                arguments=dict(tc.get("arguments") or {}),
+                metadata=dict(tc.get("metadata") or {}),
+            )
+            for tc in data.get("tool_calls") or []
+        ]
+        return cls(
+            role=data["role"],
+            content=data.get("content", ""),
+            tool_calls=calls,
+            tool_call_id=data.get("tool_call_id"),
+            name=data.get("name"),
+        )
 
 
 @dataclass
@@ -67,13 +90,22 @@ class ToolResult:
 
 
 @dataclass
+class Event:
+    """Structured runtime event emitted during AgentRunner execution."""
+
+    type: str
+    step: int = 0
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class RunResult:
     run_id: str
     branch: str
     provider: str
     final_output: str
     steps: int
-    stopped_reason: str  # "completed" | "max_steps" | "loop_detected" | "error"
+    stopped_reason: str  # "completed" | "max_steps" | "loop_detected" | "budget_exceeded" | "error"
     usage: Usage = field(default_factory=Usage)
     messages: list[Message] = field(default_factory=list)
     trace_path: str | None = None

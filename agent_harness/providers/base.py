@@ -11,6 +11,42 @@ from ..core.tools import ToolSpec
 from ..core.types import Message, ModelResponse
 
 
+class ProviderHTTPError(RuntimeError):
+    """HTTP error raised by provider endpoints with retryability metadata."""
+
+    RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+    def __init__(
+        self,
+        status_code: int,
+        url: str,
+        body: str,
+        retry_after: float | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.url = url
+        self.body = body
+        self.retry_after = retry_after
+        super().__init__(f"HTTP {status_code} from {url}: {body}")
+
+    @property
+    def retryable(self) -> bool:
+        return self.status_code in self.RETRYABLE_STATUS_CODES
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+        return val if val >= 0 else None
+    except ValueError:
+        return None
+
+
 def post_json(
     url: str,
     payload: dict[str, Any],
@@ -25,7 +61,8 @@ def post_json(
             return json.loads(resp.read().decode("utf-8"))
     except error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
+        retry_after = _parse_retry_after(exc.headers)
+        raise ProviderHTTPError(exc.code, url, detail, retry_after=retry_after) from exc
 
 
 class BaseProvider(ABC):

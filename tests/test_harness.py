@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
+import time
+from typing import Annotated, Literal
 import unittest
 
 from agent_harness import (
@@ -12,11 +15,14 @@ from agent_harness import (
     ConfirmDangerousToolHook,
     ContextManager,
     EvalCase,
+    Event,
     GeminiProvider,
     Message,
     MockProvider,
     ModelResponse,
     OpenAICompatProvider,
+    ProviderHTTPError,
+    Session,
     ToolCall,
     ToolRegistry,
     Usage,
@@ -25,7 +31,9 @@ from agent_harness import (
     format_trace_summary,
     get_branch,
     list_branches,
+    load_dotenv,
     tool,
+    truncate_output,
 )
 
 
@@ -244,6 +252,315 @@ class TestAllFiveBranches(unittest.TestCase):
                     ),
                 )
                 self.assertTrue(outcome.passed, f"{branch_name} failed: {outcome.reasons}")
+
+
+class TestV02Upgrades(unittest.TestCase):
+    def test_anthropic_merges_tool_results_and_prompt_caching(self) -> None:
+        provider = AnthropicProvider(model="claude-sonnet-4-20250514", api_key="k", enable_prompt_caching=True)
+        msgs = [
+            Message(role="system", content="System rules"),
+            Message(role="user", content="Check two things"),
+            Message(
+                role="assistant",
+                tool_calls=[
+                    ToolCall(id="tu_1", name="a", arguments={}),
+                    ToolCall(id="tu_2", name="b", arguments={}),
+                ],
+            ),
+            Message(role="tool", content="res_a", tool_call_id="tu_1", name="a"),
+            Message(role="tool", content="res_b", tool_call_id="tu_2", name="b"),
+        ]
+        payload = provider.build_payload(msgs, [])
+        self.assertIsInstance(payload["system"], list)
+        self.assertEqual(payload["system"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(len(payload["messages"]), 3)  # user, assistant, merged user
+        merged_user = payload["messages"][2]
+        self.assertEqual(merged_user["role"], "user")
+        self.assertEqual(len(merged_user["content"]), 2)
+        self.assertEqual(merged_user["content"][0]["tool_use_id"], "tu_1")
+        self.assertEqual(merged_user["content"][1]["tool_use_id"], "tu_2")
+
+    def test_gemini_merges_function_responses_and_thought_signature(self) -> None:
+        provider = GeminiProvider(model="gemini-2.5-flash", api_key="k")
+        raw_resp = {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [
+                            {
+                                "functionCall": {"id": "fc_1", "name": "t1", "args": {"x": 1}},
+                                "thoughtSignature": "sig_xyz",
+                            },
+                            {"functionCall": {"name": "t2", "args": {"y": 2}}},
+                        ]
+                    },
+                }
+            ]
+        }
+        parsed = provider.parse_response(raw_resp)
+        self.assertEqual(parsed.tool_calls[0].id, "fc_1")
+        self.assertEqual(parsed.tool_calls[0].metadata.get("thought_signature"), "sig_xyz")
+
+        payload = provider.build_payload(
+            [
+                Message(role="user", content="go"),
+                Message(role="assistant", tool_calls=parsed.tool_calls),
+                Message(role="tool", content="out1", tool_call_id="fc_1", name="t1"),
+                Message(role="tool", content="out2", tool_call_id="gemini_call_2", name="t2"),
+            ],
+            [],
+        )
+        self.assertEqual(len(payload["contents"]), 3)  # user, model, merged user
+        model_parts = payload["contents"][1]["parts"]
+        self.assertEqual(model_parts[0]["thoughtSignature"], "sig_xyz")
+        resp_parts = payload["contents"][2]["parts"]
+        self.assertEqual(len(resp_parts), 2)
+        self.assertEqual(resp_parts[0]["functionResponse"]["name"], "t1")
+        self.assertEqual(resp_parts[1]["functionResponse"]["name"], "t2")
+
+    def test_context_manager_preserves_initial_user_task_and_drops_tool_turns_atomically(self) -> None:
+        ctx = ContextManager("Sys", max_tokens=55)
+        ctx.add(Message(role="user", content="ORIGINAL TASK"))
+        ctx.add(Message(role="assistant", tool_calls=[ToolCall(id="1", name="read", arguments={"p": "a" * 80})]))
+        ctx.add(Message(role="tool", content="big output " + ("y" * 120), tool_call_id="1", name="read"))
+        ctx.add(Message(role="assistant", content="Middle reply " + ("z" * 120)))
+        ctx.add(Message(role="user", content="Latest follow-up"))
+
+        msgs = ctx.messages()
+        self.assertEqual(msgs[0].role, "system")
+        self.assertEqual(msgs[1].role, "user")
+        self.assertEqual(msgs[1].content, "ORIGINAL TASK")
+        self.assertEqual(msgs[-1].content, "Latest follow-up")
+        # Ensure no orphaned tool message follows user directly
+        for idx in range(1, len(msgs)):
+            if msgs[idx].role == "tool":
+                self.assertEqual(msgs[idx - 1].role, "assistant")
+
+    def test_tool_timeout_is_non_blocking(self) -> None:
+        @tool(description="Sleep too long.", timeout_s=0.1)
+        def sleepy() -> str:
+            time.sleep(1.5)
+            return "done"
+
+        registry = ToolRegistry([sleepy])
+        t0 = time.perf_counter()
+        res = registry.execute(ToolCall(id="c1", name="sleepy", arguments={}))
+        elapsed = time.perf_counter() - t0
+        self.assertFalse(res.ok)
+        self.assertIn("timed out", res.output)
+        self.assertLess(elapsed, 0.6)
+
+    def test_tool_schema_annotated_literal_validation_and_truncation(self) -> None:
+        @tool(description="Choose mode.")
+        def pick(
+            mode: Annotated[Literal["fast", "safe"], "Execution mode"],
+            count: int,
+        ) -> str:
+            return f"{mode}:{count}"
+
+        props = pick.parameters["properties"]
+        self.assertEqual(props["mode"]["type"], "string")
+        self.assertEqual(props["mode"]["enum"], ["fast", "safe"])
+        self.assertEqual(props["mode"]["description"], "Execution mode")
+
+        registry = ToolRegistry([pick], max_output_chars=120)
+        bad_missing = registry.execute(ToolCall(id="c1", name="pick", arguments={"mode": "fast"}))
+        self.assertFalse(bad_missing.ok)
+        self.assertIn("missing required", bad_missing.output)
+
+        bad_extra = registry.execute(ToolCall(id="c2", name="pick", arguments={"mode": "fast", "count": 1, "extra": 9}))
+        self.assertFalse(bad_extra.ok)
+        self.assertIn("unexpected argument", bad_extra.output)
+
+        truncated = truncate_output(("A" * 100) + ("B" * 200) + ("C" * 100), 120)
+        self.assertLessEqual(len(truncated), 120)
+        self.assertIn("truncated", truncated)
+        self.assertTrue(truncated.startswith("AAAA"))
+        self.assertTrue(truncated.endswith("CCCC"))
+
+    def test_runner_retries_only_retryable_http_errors(self) -> None:
+        class Flaky429Provider(MockProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def generate(self, messages, tools):
+                self.calls += 1
+                if self.calls == 1:
+                    raise ProviderHTTPError(429, "https://api.example.com", "rate limit", retry_after=0.01)
+                return ModelResponse(content="Recovered after 429")
+
+        p_retry = Flaky429Provider()
+        runner_ok = AgentRunner(provider=p_retry, tools=ToolRegistry(), system_prompt="s", max_retries=2, trace_dir=None)
+        res_ok = runner_ok.run("hi")
+        self.assertEqual(res_ok.stopped_reason, "completed")
+        self.assertEqual(p_retry.calls, 2)
+
+        class Auth401Provider(MockProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def generate(self, messages, tools):
+                self.calls += 1
+                raise ProviderHTTPError(401, "https://api.example.com", "invalid api key")
+
+        p_auth = Auth401Provider()
+        runner_fail = AgentRunner(provider=p_auth, tools=ToolRegistry(), system_prompt="s", max_retries=2, trace_dir=None)
+        res_fail = runner_fail.run("hi")
+        self.assertEqual(res_fail.stopped_reason, "error")
+        self.assertEqual(p_auth.calls, 1)
+
+    def test_parallel_read_only_tools_preserve_order_and_concurrency(self) -> None:
+        import threading
+
+        barrier = threading.Barrier(2, timeout=1.0)
+
+        @tool(description="Concurrent read tool.")
+        def slow_read(tag: str) -> str:
+            # Both calls must enter simultaneously; sequential execution would time out
+            barrier.wait()
+            return f"val:{tag}"
+
+        provider = MockProvider(
+            scripted_responses=[
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="1", name="slow_read", arguments={"tag": "first"}),
+                        ToolCall(id="2", name="slow_read", arguments={"tag": "second"}),
+                    ]
+                ),
+                ModelResponse(content="Done"),
+            ]
+        )
+        runner = AgentRunner(provider=provider, tools=ToolRegistry([slow_read]), system_prompt="s", trace_dir=None)
+        res = runner.run("parallel")
+        self.assertEqual(res.stopped_reason, "completed")
+        tool_msgs = [m for m in res.messages if m.role == "tool"]
+        self.assertEqual([m.content for m in tool_msgs], ["val:first", "val:second"])
+
+    def test_session_persistence_events_budget_and_oscillation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sess_path = Path(tmp) / "chat.session.jsonl"
+            session = Session(branch="general", path=sess_path)
+            events: list[Event] = []
+
+            p1 = MockProvider(scripted_responses=[ModelResponse(content="Reply 1", usage=Usage(total_tokens=20))])
+            runner1 = AgentRunner(provider=p1, tools=ToolRegistry(), system_prompt="sys", trace_dir=None)
+            runner1.run("Turn 1", session=session, on_event=events.append)
+            self.assertTrue(sess_path.exists())
+            self.assertEqual(events[0].type, "run_start")
+            self.assertEqual(events[-1].type, "run_end")
+
+            loaded = Session.load(sess_path)
+            self.assertEqual(len(loaded.history()), 2)
+            p2 = MockProvider(scripted_responses=[ModelResponse(content="Reply 2", usage=Usage(total_tokens=20))])
+            runner2 = AgentRunner(provider=p2, tools=ToolRegistry(), system_prompt="sys", trace_dir=None)
+            res2 = runner2.run("Turn 2", session=loaded)
+            user_turns = [m.content for m in res2.messages if m.role == "user"]
+            self.assertEqual(user_turns, ["Turn 1", "Turn 2"])
+
+        # Token budget stop
+        p_budget = MockProvider(
+            scripted_responses=[
+                ModelResponse(
+                    tool_calls=[ToolCall(id="1", name="noop", arguments={})],
+                    usage=Usage(total_tokens=150),
+                )
+            ]
+        )
+        runner_budget = AgentRunner(
+            provider=p_budget,
+            tools=ToolRegistry([tool(description="noop")(lambda: "ok")]),
+            system_prompt="sys",
+            max_total_tokens=100,
+            trace_dir=None,
+        )
+        res_budget = runner_budget.run("budget")
+        self.assertEqual(res_budget.stopped_reason, "budget_exceeded")
+
+        # Oscillation detection (A -> B -> A -> B)
+        @tool(description="A")
+        def ta() -> str:
+            return "a"
+
+        @tool(description="B")
+        def tb() -> str:
+            return "b"
+
+        p_osc = MockProvider(
+            scripted_responses=[
+                ModelResponse(tool_calls=[ToolCall(id="1", name="ta", arguments={})]),
+                ModelResponse(tool_calls=[ToolCall(id="2", name="tb", arguments={})]),
+                ModelResponse(tool_calls=[ToolCall(id="3", name="ta", arguments={})]),
+                ModelResponse(tool_calls=[ToolCall(id="4", name="tb", arguments={})]),
+            ]
+        )
+        runner_osc = AgentRunner(provider=p_osc, tools=ToolRegistry([ta, tb]), system_prompt="sys", trace_dir=None)
+        res_osc = runner_osc.run("oscillate")
+        self.assertEqual(res_osc.stopped_reason, "loop_detected")
+        self.assertEqual(res_osc.steps, 4)
+
+    def test_coding_branch_read_lines_edit_and_grep_ignores(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "app.py").write_text("line1\nfoo = 1\nfoo = 1\nline4\n", encoding="utf-8")
+            (ws / "__pycache__").mkdir()
+            (ws / "__pycache__" / "app.cpython-311.pyc").write_text("foo", encoding="utf-8")
+
+            coding = get_branch("coding")
+            tools = {spec.name: spec for spec in coding.build_tools(ws)}
+            reg = ToolRegistry(list(tools.values()))
+
+            read_res = reg.execute(ToolCall(id="1", name="read_file", arguments={"path": "app.py", "start_line": 2, "end_line": 3}))
+            self.assertTrue(read_res.ok)
+            self.assertEqual(read_res.output, "2: foo = 1\n3: foo = 1")
+
+            ambig = reg.execute(ToolCall(id="2", name="edit_file", arguments={"path": "app.py", "old_text": "foo = 1", "new_text": "foo = 2"}))
+            self.assertFalse(ambig.ok)
+            self.assertIn("matched 2 times", ambig.output)
+
+            uniq = reg.execute(
+                ToolCall(id="3", name="edit_file", arguments={"path": "app.py", "old_text": "line1\nfoo = 1", "new_text": "line1\nfoo = 99"})
+            )
+            self.assertTrue(uniq.ok)
+            self.assertIn("foo = 99", (ws / "app.py").read_text(encoding="utf-8"))
+
+            escape = reg.execute(ToolCall(id="4", name="edit_file", arguments={"path": "../oops.txt", "old_text": "a", "new_text": "b"}))
+            self.assertFalse(escape.ok)
+            self.assertIn("escapes workspace", escape.output)
+
+            grep_res = reg.execute(ToolCall(id="5", name="grep_files", arguments={"query": "FOO", "case_sensitive": False}))
+            self.assertTrue(grep_res.ok)
+            self.assertIn("app.py:2:", grep_res.output)
+            self.assertNotIn("__pycache__", grep_res.output)
+
+    def test_load_dotenv_respects_quotes_comments_and_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                '# comment\nexport TEST_MINI_A="hello world"\nTEST_MINI_B=\'single\'\nEMPTY=\n',
+                encoding="utf-8",
+            )
+            old_a = os.environ.pop("TEST_MINI_A", None)
+            old_b = os.environ.get("TEST_MINI_B")
+            os.environ["TEST_MINI_B"] = "keep_me"
+            try:
+                loaded = load_dotenv(env_file, override=False)
+                self.assertEqual(loaded["TEST_MINI_A"], "hello world")
+                self.assertEqual(os.environ["TEST_MINI_A"], "hello world")
+                self.assertEqual(os.environ["TEST_MINI_B"], "keep_me")
+                load_dotenv(env_file, override=True)
+                self.assertEqual(os.environ["TEST_MINI_B"], "single")
+            finally:
+                os.environ.pop("TEST_MINI_A", None)
+                if old_a is not None:
+                    os.environ["TEST_MINI_A"] = old_a
+                if old_b is not None:
+                    os.environ["TEST_MINI_B"] = old_b
+                else:
+                    os.environ.pop("TEST_MINI_B", None)
 
 
 if __name__ == "__main__":

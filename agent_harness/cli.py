@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
 
 from .branches import get_branch, list_branches
-from .core import ConsoleLoggerHook, format_trace_summary
-from .providers import create_provider
+from .core import ConsoleLoggerHook, Session, format_trace_summary
+from .providers import create_provider, load_dotenv
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
+
     parser = argparse.ArgumentParser(
         prog="agent-harness",
         description="agent-harness-mini: small, transparent, multi-branch Python agent harness",
@@ -21,6 +24,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-url", default=None, help="Optional custom OpenAI-compatible base URL")
     parser.add_argument("--workspace", default=".", help="Workspace directory for file/research tools")
     parser.add_argument("--trace-dir", default="traces", help="Directory for JSONL trace files")
+    parser.add_argument("--session", default=None, help="Path to a JSONL session file to resume/save multi-turn state")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Start an interactive multi-turn REPL")
+    parser.add_argument("--max-steps", type=int, default=None, help="Override max steps per turn")
+    parser.add_argument("--max-tokens", type=int, default=None, help="Stop early if total tokens exceed this budget")
     parser.add_argument("--auto-approve", action="store_true", help="Skip interactive confirmation for dangerous tools")
     parser.add_argument("--list-branches", action="store_true", help="List available scenario branches and exit")
     parser.add_argument("--replay", default=None, help="Inspect a saved JSONL trace file and exit")
@@ -37,12 +44,17 @@ def main(argv: list[str] | None = None) -> int:
         print(format_trace_summary(args.replay))
         return 0
 
-    if not args.prompt:
-        parser.error("Please provide a prompt, or use --list-branches / --replay.")
+    if not args.prompt and not args.interactive:
+        parser.error("Please provide a prompt, use --interactive, or use --list-branches / --replay.")
 
     branch = get_branch(args.branch)
     provider = create_provider(args.provider, base_url=args.base_url)
     extra_hooks = [] if args.quiet else [ConsoleLoggerHook()]
+
+    session: Session | None = None
+    if args.session:
+        session_path = Path(args.session)
+        session = Session.load(session_path) if session_path.exists() else Session(branch=args.branch, path=session_path)
 
     runner = branch.create_runner(
         provider=provider,
@@ -50,14 +62,35 @@ def main(argv: list[str] | None = None) -> int:
         auto_approve=args.auto_approve,
         extra_hooks=extra_hooks,
         trace_dir=args.trace_dir,
+        max_steps=args.max_steps,
+        max_total_tokens=args.max_tokens,
     )
-    result = runner.run(args.prompt)
 
-    print("\n=== Final Output ===")
-    print(result.final_output)
-    print(f"\n[run_id={result.run_id} | branch={result.branch} | steps={result.steps} | reason={result.stopped_reason} | tokens={result.usage.total_tokens}]")
-    if result.trace_path:
-        print(f"[trace={result.trace_path}]")
+    def _run_turn(prompt_text: str) -> None:
+        result = runner.run(prompt_text, session=session)
+        print("\n=== Final Output ===")
+        print(result.final_output)
+        print(f"\n[run_id={result.run_id} | branch={result.branch} | steps={result.steps} | reason={result.stopped_reason} | tokens={result.usage.total_tokens}]")
+        if result.trace_path:
+            print(f"[trace={result.trace_path}]")
+
+    if args.prompt:
+        _run_turn(args.prompt)
+
+    if args.interactive:
+        print(f"Interactive mode ({branch.name} | {provider.name}). Type 'exit' or 'quit' to stop.")
+        while True:
+            try:
+                user_line = input("\n> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not user_line:
+                continue
+            if user_line.lower() in {"exit", "quit"}:
+                break
+            _run_turn(user_line)
+
     return 0
 
 
