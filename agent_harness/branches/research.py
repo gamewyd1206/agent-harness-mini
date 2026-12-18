@@ -3,36 +3,57 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any
 
+from ..core.session import atomic_write_text
 from ..core.tools import ToolSpec, tool
+from ..core.types import RunContext
 from .base import BranchPreset
 
 
+def _scope_key(ctx: RunContext | None) -> tuple[str, str]:
+    return (ctx.tenant_id, ctx.user_id) if ctx is not None else ("default", "anonymous")
+
+
 def _build_research_tools(workspace: Path) -> list[ToolSpec]:
-    sources: dict[str, dict[str, str]] = {}
+    base = workspace.resolve()
+    lock = threading.Lock()
+    sources_by_scope: dict[tuple[str, str], dict[str, dict[str, str]]] = {}
 
     @tool(description="Record a research source note with an ID, title, finding, and optional URL.")
-    def add_source_note(source_id: str, title: str, finding: str, url: str = "") -> dict[str, Any]:
-        sources[source_id] = {"id": source_id, "title": title, "finding": finding, "url": url}
-        return {"stored": sources[source_id], "total_sources": len(sources)}
+    def add_source_note(source_id: str, title: str, finding: str, url: str = "", ctx: RunContext | None = None) -> dict[str, Any]:
+        key = _scope_key(ctx)
+        with lock:
+            sources = sources_by_scope.setdefault(key, {})
+            sources[source_id] = {"id": source_id, "title": title, "finding": finding, "url": url}
+            return {"stored": dict(sources[source_id]), "total_sources": len(sources)}
 
     @tool(description="List all collected research source notes.")
-    def list_sources() -> list[dict[str, str]]:
-        return list(sources.values())
+    def list_sources(ctx: RunContext | None = None) -> list[dict[str, str]]:
+        key = _scope_key(ctx)
+        with lock:
+            return [dict(item) for item in sources_by_scope.get(key, {}).values()]
 
-    @tool(description="Export a Markdown research brief with references into the workspace.")
-    def export_research_brief(filename: str, title: str, synthesis: str) -> str:
-        target = (workspace / filename).resolve()
-        target.relative_to(workspace)
+    @tool(description="Export a Markdown research brief with references into the workspace.", dangerous=True)
+    def export_research_brief(filename: str, title: str, synthesis: str, ctx: RunContext | None = None) -> str:
+        target = (base / filename).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError as exc:
+            raise PermissionError(f"Path escapes workspace: {filename}") from exc
+
+        key = _scope_key(ctx)
+        with lock:
+            items = [dict(item) for item in sources_by_scope.get(key, {}).values()]
+
         lines = [f"# {title}", "", synthesis.strip(), "", "## References"]
-        for item in sources.values():
+        for item in items:
             ref = f"- [{item['id']}] **{item['title']}**: {item['finding']}"
             if item["url"]:
                 ref += f" ({item['url']})"
             lines.append(ref)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        atomic_write_text(target, "\n".join(lines) + "\n")
         return f"Exported research brief to {filename}"
 
     return [add_source_note, list_sources, export_research_brief]

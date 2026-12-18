@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 from ..core.hooks import ConfirmDangerousToolHook
+from ..core.session import atomic_write_text
 from ..core.tools import ToolSpec, tool
 from .base import BranchPreset
 
@@ -62,8 +63,7 @@ def _build_coding_tools(workspace: Path) -> list[ToolSpec]:
     @tool(description="Write UTF-8 text to a file inside the workspace.", dangerous=True)
     def write_file(path: str, content: str) -> str:
         target = _resolve_in_workspace(workspace, path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        atomic_write_text(target, content)
         return f"Wrote {len(content)} chars to {path}"
 
     @tool(description="Make a targeted search-and-replace edit in a workspace file.", dangerous=True)
@@ -83,7 +83,7 @@ def _build_coding_tools(workspace: Path) -> list[ToolSpec]:
             )
         updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
         applied = count if replace_all else 1
-        target.write_text(updated, encoding="utf-8")
+        atomic_write_text(target, updated)
         return f"Updated {path} ({applied} replacement(s))."
 
     @tool(description="Search for a substring across text files in the workspace.")

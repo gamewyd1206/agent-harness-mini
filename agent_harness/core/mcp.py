@@ -24,7 +24,7 @@ class StdioMCPClient:
         cwd: str | Path | None = None,
         timeout_s: float = 15.0,
         client_name: str = "agent-harness-mini",
-        client_version: str = "1.0.0",
+        client_version: str = "1.0.1",
     ) -> None:
         if not command:
             raise ValueError("StdioMCPClient requires a non-empty command list.")

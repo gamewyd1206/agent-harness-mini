@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from urllib import error as urllib_error, request as urllib_request
 
@@ -22,6 +24,7 @@ from agent_harness import (
     QuotaRule,
     ToolCall,
     ToolRegistry,
+    __version__,
     tool,
 )
 
@@ -54,7 +57,7 @@ class TestHarnessHTTPServer(unittest.TestCase):
             with urllib_request.urlopen(f"{base}/healthz", timeout=5) as resp:
                 health = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(health["status"], "ok")
-                self.assertEqual(health["version"], "1.0.0")
+                self.assertEqual(health["version"], __version__)
 
             unauth_req = urllib_request.Request(
                 f"{base}/v1/runs", data=b'{"prompt":"hi"}', headers={"Content-Type": "application/json"}, method="POST"
@@ -244,6 +247,51 @@ class TestHarnessHTTPServer(unittest.TestCase):
                 self.assertIn("unexpected crash", err_500.exception.read().decode("utf-8"))
             finally:
                 server.stop()
+
+    def test_http_server_concurrency_backpressure_429(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingProvider(MockProvider):
+            def generate(self, messages, tools):
+                entered.set()
+                release.wait(timeout=3.0)
+                return ModelResponse(content="unblocked")
+
+        runner = AgentRunner(provider=BlockingProvider(), tools=ToolRegistry(), system_prompt="sys", trace_dir=None)
+        server = HarnessHTTPServer(runner, host="127.0.0.1", port=0, max_concurrent_runs=1)
+        host, port = server.start_background()
+        base = f"http://{host}:{port}"
+        try:
+            def _first_call():
+                req = urllib_request.Request(
+                    f"{base}/v1/runs", data=b'{"prompt":"hold"}', headers={"Content-Type": "application/json"}, method="POST"
+                )
+                with urllib_request.urlopen(req, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            t = threading.Thread(target=_first_call, daemon=True)
+            t.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+
+            # Second overlapping request must receive 429 with Retry-After: 1
+            second_req = urllib_request.Request(
+                f"{base}/v1/runs", data=b'{"prompt":"overflow"}', headers={"Content-Type": "application/json"}, method="POST"
+            )
+            with self.assertRaises(urllib_error.HTTPError) as err_429:
+                urllib_request.urlopen(second_req, timeout=5)
+            self.assertEqual(err_429.exception.code, 429)
+            self.assertEqual(err_429.exception.headers.get("Retry-After"), "1")
+
+            release.set()
+            t.join(timeout=3.0)
+
+            with urllib_request.urlopen(f"{base}/metrics", timeout=5) as resp:
+                metrics_txt = resp.read().decode("utf-8")
+            self.assertIn("agent_harness_rejected_concurrency_total 1", metrics_txt)
+        finally:
+            release.set()
+            server.stop()
 
 
 if __name__ == "__main__":

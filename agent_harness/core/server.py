@@ -75,12 +75,15 @@ class HarnessHTTPServer:
         port: int = 8080,
         api_key: str | None = None,
         max_body_bytes: int = 2 * 1024 * 1024,
+        max_concurrent_runs: int = 32,
     ) -> None:
         self.runner = runner
         self.host = host
         self.port = port
         self.api_key = api_key
         self.max_body_bytes = max(1, int(max_body_bytes))
+        self.max_concurrent_runs = max(1, int(max_concurrent_runs))
+        self._concurrency_sem = threading.BoundedSemaphore(self.max_concurrent_runs)
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -90,6 +93,7 @@ class HarnessHTTPServer:
         self._tokens_total = 0
         self._cost_usd_total = 0.0
         self._errors_total = 0
+        self._rejected_concurrency_total = 0
 
     def _record_result_metrics(self, res: RunResult) -> None:
         with self._metrics_lock:
@@ -103,6 +107,10 @@ class HarnessHTTPServer:
     def _record_error_metric(self) -> None:
         with self._metrics_lock:
             self._errors_total += 1
+
+    def _record_concurrency_rejection(self) -> None:
+        with self._metrics_lock:
+            self._rejected_concurrency_total += 1
 
     def render_prometheus_metrics(self) -> str:
         dlq_pending = 0
@@ -125,6 +133,8 @@ class HarnessHTTPServer:
                     f"agent_harness_cost_usd_total {self._cost_usd_total:.6f}",
                     "# TYPE agent_harness_errors_total counter",
                     f"agent_harness_errors_total {self._errors_total}",
+                    "# TYPE agent_harness_rejected_concurrency_total counter",
+                    f"agent_harness_rejected_concurrency_total {self._rejected_concurrency_total}",
                     "# TYPE agent_harness_dlq_pending gauge",
                     f"agent_harness_dlq_pending {dlq_pending}",
                 ]
@@ -140,16 +150,23 @@ class HarnessHTTPServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-            def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+            def _send_bytes(
+                self, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None
+            ) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            def _send_json(
+                self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None
+            ) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self._send_bytes(status, "application/json; charset=utf-8", body)
+                self._send_bytes(status, "application/json; charset=utf-8", body, extra_headers=extra_headers)
 
             def _read_json(self) -> dict[str, Any]:
                 raw_len = self.headers.get("Content-Length") or "0"
@@ -179,9 +196,11 @@ class HarnessHTTPServer:
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
                 if path == "/healthz":
+                    from .. import __version__
+
                     self._send_json(
                         HTTPStatus.OK,
-                        {"status": "ok", "version": "1.0.0", "branch": parent.runner.branch_name},
+                        {"status": "ok", "version": __version__, "branch": parent.runner.branch_name},
                     )
                     return
 
@@ -271,6 +290,15 @@ class HarnessHTTPServer:
                             tenant_id=effective_tenant,
                         )
 
+                    if not parent._concurrency_sem.acquire(blocking=False):
+                        parent._record_concurrency_rejection()
+                        self._send_json(
+                            HTTPStatus.TOO_MANY_REQUESTS,
+                            {"error": "too many concurrent runs; retry shortly"},
+                            extra_headers={"Retry-After": "1"},
+                        )
+                        return
+
                     if path == "/v1/runs":
                         try:
                             res = parent.runner.run(
@@ -285,6 +313,8 @@ class HarnessHTTPServer:
                             parent._record_error_metric()
                             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
                             return
+                        finally:
+                            parent._concurrency_sem.release()
                         parent._record_result_metrics(res)
                         self._send_json(HTTPStatus.OK, _result_to_dict(res))
                         return
@@ -325,6 +355,8 @@ class HarnessHTTPServer:
                             self.wfile.flush()
                         except OSError:
                             pass
+                    finally:
+                        parent._concurrency_sem.release()
                     self.close_connection = True
                     return
 
@@ -353,12 +385,22 @@ class HarnessHTTPServer:
                         return
                     approved = bool(body.get("approved", False))
                     note = str(body.get("note", ""))
+                    if not parent._concurrency_sem.acquire(blocking=False):
+                        parent._record_concurrency_rejection()
+                        self._send_json(
+                            HTTPStatus.TOO_MANY_REQUESTS,
+                            {"error": "too many concurrent runs; retry shortly"},
+                            extra_headers={"Retry-After": "1"},
+                        )
+                        return
                     try:
                         res = parent.runner.resume(session, approved=approved, approver_note=note, context=ctx)
                     except Exception as exc:
                         parent._record_error_metric()
                         self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
                         return
+                    finally:
+                        parent._concurrency_sem.release()
                     parent._record_result_metrics(res)
                     self._send_json(HTTPStatus.OK, _result_to_dict(res))
                     return

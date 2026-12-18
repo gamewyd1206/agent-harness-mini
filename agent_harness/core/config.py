@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
 from typing import Any
 
 from ..providers import ProviderRouter, create_provider
-from .context import summarize_messages
+from .context import make_llm_compactor, summarize_messages
 from .delivery import (
     DeliveryPipeline,
     DeliveryRoute,
@@ -24,7 +26,27 @@ from .quota import QuotaManager, QuotaRule
 from .runner import AgentRunner
 from .skills import SkillRegistry
 from .storage import FileArtifactStore, FileSessionStore, create_artifact_read_tool
+from .subagent import SubagentConfig, create_subagent_tool
 from .tools import ToolRegistry
+
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_env_vars(value: Any) -> Any:
+    if isinstance(value, str):
+        def _replace(match: re.Match[str]) -> str:
+            var_name = match.group(1)
+            default_val = match.group(2)
+            if var_name in os.environ:
+                return os.environ[var_name]
+            return default_val if default_val is not None else ""
+
+        return _ENV_VAR_RE.sub(_replace, value)
+    if isinstance(value, list):
+        return [_expand_env_vars(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _expand_env_vars(v) for k, v in value.items()}
+    return value
 
 
 def _build_provider(cfg: Any):
@@ -63,16 +85,35 @@ def _build_output_pipeline(sinks_cfg: list[dict[str, Any]] | None, dlq_dir: str 
     for item in sinks_cfg or []:
         kind = str(item.get("type", "file")).lower()
         on_reasons = tuple(item.get("on_reasons") or ())
+        allow_private = bool(item.get("allow_private_hosts", True))
         if kind == "file":
             sink = FileOutputSink(item["path"], fmt=item.get("format", "markdown"), append=bool(item.get("append", False)))
         elif kind == "webhook":
-            sink = WebhookOutputSink(item["url"], secret=item.get("secret"), headers=item.get("headers"))
+            sink = WebhookOutputSink(
+                item["url"],
+                secret=item.get("secret"),
+                headers=item.get("headers"),
+                allow_private_hosts=allow_private,
+            )
         elif kind == "feishu":
-            sink = feishu_webhook_sink(item["url"], title=item.get("title", "Agent Harness Report"), secret=item.get("secret"))
+            sink = feishu_webhook_sink(
+                item["url"],
+                title=item.get("title", "Agent Harness Report"),
+                secret=item.get("secret"),
+                allow_private_hosts=allow_private,
+            )
         elif kind == "wecom":
-            sink = wecom_webhook_sink(item["url"], title=item.get("title", "Agent Harness Report"))
+            sink = wecom_webhook_sink(
+                item["url"],
+                title=item.get("title", "Agent Harness Report"),
+                allow_private_hosts=allow_private,
+            )
         elif kind == "dingtalk":
-            sink = dingtalk_webhook_sink(item["url"], title=item.get("title", "Agent Harness Report"))
+            sink = dingtalk_webhook_sink(
+                item["url"],
+                title=item.get("title", "Agent Harness Report"),
+                allow_private_hosts=allow_private,
+            )
         else:
             raise ValueError(f"Unsupported output sink type: {kind!r}")
         routes.append(DeliveryRoute(sink=sink, on_reasons=on_reasons))
@@ -82,13 +123,14 @@ def _build_output_pipeline(sinks_cfg: list[dict[str, Any]] | None, dlq_dir: str 
 
 
 def load_runner_from_config(config: dict[str, Any] | str | Path) -> AgentRunner:
-    """Assemble an enterprise AgentRunner from a JSON file path or dict."""
+    """Assemble an enterprise AgentRunner from a JSON file path or dict (with ${ENV_VAR} expansion)."""
     from ..branches import get_branch
 
     if isinstance(config, (str, Path)):
-        cfg = json.loads(Path(config).read_text(encoding="utf-8"))
+        raw_cfg = json.loads(Path(config).read_text(encoding="utf-8"))
     else:
-        cfg = dict(config)
+        raw_cfg = dict(config)
+    cfg = _expand_env_vars(raw_cfg)
 
     branch_name = str(cfg.get("branch", "general"))
     preset = get_branch(branch_name)
@@ -116,13 +158,12 @@ def load_runner_from_config(config: dict[str, Any] | str | Path) -> AgentRunner:
             system_prompt = f"{system_prompt}\n\n{idx}"
         tools_list.append(skill_reg.build_tool())
 
-    registry = ToolRegistry(tools_list, artifact_store=artifact_store)
-
     hooks: list[BaseHook] = []
     redaction_cfg = cfg.get("redaction")
     if redaction_cfg:
         redact_emails = bool(redaction_cfg.get("redact_emails", False)) if isinstance(redaction_cfg, dict) else False
-        hooks.append(RedactionHook(redact_emails=redact_emails))
+        redact_phones = bool(redaction_cfg.get("redact_phones", False)) if isinstance(redaction_cfg, dict) else False
+        hooks.append(RedactionHook(redact_emails=redact_emails, redact_phones=redact_phones))
 
     policy_cfg = cfg.get("policy")
     if isinstance(policy_cfg, dict):
@@ -138,7 +179,28 @@ def load_runner_from_config(config: dict[str, Any] | str | Path) -> AgentRunner:
         ]
         hooks.append(PolicyHook(rules, require_approval_for_dangerous=bool(policy_cfg.get("require_approval_for_dangerous", True))))
 
-    compactor = summarize_messages if cfg.get("compactor") == "summarize" else None
+    subagent_cfg = cfg.get("subagent")
+    if isinstance(subagent_cfg, dict) and subagent_cfg.get("enabled", True):
+        sub_conf = SubagentConfig(
+            max_depth=int(subagent_cfg.get("max_depth", 2)),
+            default_max_steps=int(subagent_cfg.get("default_max_steps", 6)),
+            max_cost_usd=subagent_cfg.get("max_cost_usd"),
+            allowed_branches=tuple(subagent_cfg.get("allowed_branches") or ()),
+        )
+        tools_list.append(
+            create_subagent_tool(provider, workspace=workspace, config=sub_conf, hooks=hooks, trace_dir=trace_dir)
+        )
+
+    registry = ToolRegistry(tools_list, artifact_store=artifact_store)
+
+    compactor_mode = cfg.get("compactor")
+    if compactor_mode == "summarize":
+        compactor = summarize_messages
+    elif compactor_mode == "llm":
+        compactor = make_llm_compactor(provider)
+    else:
+        compactor = None
+
     quota_manager = _build_quota(cfg.get("quota"))
     pipeline = _build_output_pipeline(cfg.get("output_sinks"), dlq_dir)
 

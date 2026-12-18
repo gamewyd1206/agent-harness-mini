@@ -74,6 +74,7 @@ from .core import (
     load_runner_from_config,
     make_llm_compactor,
     redact_text,
+    redact_value,
     reset_current_context,
     set_current_context,
     summarize_messages,
@@ -101,7 +102,7 @@ from .providers import (
     post_sse,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 __all__ = [
     "AgentRunner",
@@ -194,6 +195,7 @@ __all__ = [
     "post_json",
     "post_sse",
     "redact_text",
+    "redact_value",
     "reset_current_context",
     "set_current_context",
     "summarize_messages",

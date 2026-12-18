@@ -24,7 +24,7 @@ from .delivery import (
 from .evals import CaseResult, EvalDiff, EvalReport, EvalSuite, SuiteCase, compare_reports
 from .hooks import BaseHook, ConfirmDangerousToolHook, ConsoleLoggerHook, HookDecision, HookManager
 from .mcp import StdioMCPClient
-from .policy import PolicyHook, PolicyRule, RedactionHook, redact_text
+from .policy import PolicyHook, PolicyRule, RedactionHook, redact_text, redact_value
 from .quota import QuotaManager, QuotaRule
 from .runner import AgentRunner
 from .schema import extract_json, validate_json_schema
@@ -137,6 +137,7 @@ __all__ = [
     "load_trace",
     "make_llm_compactor",
     "redact_text",
+    "redact_value",
     "reset_current_context",
     "set_current_context",
     "summarize_messages",

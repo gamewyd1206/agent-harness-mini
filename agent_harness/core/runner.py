@@ -135,8 +135,16 @@ class AgentRunner:
             return sink, sink.path_for(run_id)
         return None, None
 
-    @staticmethod
+    def _sanitize_trace(self, payload: dict[str, Any]) -> dict[str, Any]:
+        cleaned = payload
+        for hook in self.hooks.hooks:
+            sanitizer = getattr(hook, "sanitize_payload", None)
+            if callable(sanitizer):
+                cleaned = sanitizer(cleaned)
+        return cleaned
+
     def _emit(
+        self,
         sink: TraceSink | None,
         _run_id: str,
         _event_type: str,
@@ -146,7 +154,8 @@ class AgentRunner:
         **ev_data: Any,
     ) -> Event:
         if sink is not None:
-            sink.emit(_run_id, _event_type, _trace_data if _trace_data is not None else {"step": _step, **ev_data})
+            raw_payload = _trace_data if _trace_data is not None else {"step": _step, **ev_data}
+            sink.emit(_run_id, _event_type, self._sanitize_trace(raw_payload))
         return Event(type=_event_type, step=_step, data=ev_data)
 
     def _finalize_tool(
@@ -159,7 +168,9 @@ class AgentRunner:
             sink.emit(
                 run_id,
                 "tool_result",
-                {"step": step, "tool_call_id": res.tool_call_id, "name": res.name, "ok": res.ok, "blocked": res.blocked, "duration_ms": res.duration_ms, "output": res.output},
+                self._sanitize_trace(
+                    {"step": step, "tool_call_id": res.tool_call_id, "name": res.name, "ok": res.ok, "blocked": res.blocked, "duration_ms": res.duration_ms, "output": res.output}
+                ),
             )
         context.add(Message(role="tool", content=res.output, tool_call_id=call.id, name=call.name))
         return Event(type="tool_end", step=step, data={"name": res.name, "ok": res.ok, "blocked": res.blocked, "duration_ms": res.duration_ms})
@@ -519,12 +530,17 @@ class AgentRunner:
         finally:
             reset_current_context(ctx_token)
 
-    @staticmethod
     def _emit_resume_start(
-        sink: TraceSink | None, run_id: str, session: Session, run_ctx: RunContext, pending: PendingApproval, approved: bool, note: str
+        self, sink: TraceSink | None, run_id: str, session: Session, run_ctx: RunContext, pending: PendingApproval, approved: bool, note: str
     ) -> Event:
         if sink is not None:
-            sink.emit(run_id, "run_resume", {"run_id": run_id, "session_id": session.session_id, "approved": approved, "note": note, "tenant_id": run_ctx.tenant_id, "trace_id": run_ctx.trace_id})
+            sink.emit(
+                run_id,
+                "run_resume",
+                self._sanitize_trace(
+                    {"run_id": run_id, "session_id": session.session_id, "approved": approved, "note": note, "tenant_id": run_ctx.tenant_id, "trace_id": run_ctx.trace_id}
+                ),
+            )
         return Event(type="run_start", step=pending.step, data={"run_id": run_id, "resumed": True, "approved": approved, "session_id": session.session_id})
 
     def run_stream(self, user_prompt: str, **kwargs: Any) -> Iterator[Event]:

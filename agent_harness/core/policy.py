@@ -15,9 +15,15 @@ _DEFAULT_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (
+        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"), "Bearer [REDACTED_TOKEN]"),
 )
 _EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_PATTERN = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 
 
 def redact_text(
@@ -25,8 +31,9 @@ def redact_text(
     extra_patterns: list[tuple[str, str]] | None = None,
     *,
     redact_emails: bool = False,
+    redact_phones: bool = False,
 ) -> str:
-    """Mask API keys, bearer tokens, optional emails, and custom regex patterns in text."""
+    """Mask API keys, AWS/PEM secrets, bearer tokens, optional emails/phones, and custom patterns in text."""
     if not text:
         return text
     sanitized = text
@@ -34,10 +41,34 @@ def redact_text(
         sanitized = pattern.sub(replacement, sanitized)
     if redact_emails:
         sanitized = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", sanitized)
+    if redact_phones:
+        sanitized = _PHONE_PATTERN.sub("[REDACTED_PHONE]", sanitized)
     if extra_patterns:
         for raw_pat, replacement in extra_patterns:
             sanitized = re.sub(raw_pat, replacement, sanitized)
     return sanitized
+
+
+def redact_value(
+    value: Any,
+    extra_patterns: list[tuple[str, str]] | None = None,
+    *,
+    redact_emails: bool = False,
+    redact_phones: bool = False,
+) -> Any:
+    """Recursively redact strings inside dicts, lists, and tuples."""
+    if isinstance(value, str):
+        return redact_text(value, extra_patterns, redact_emails=redact_emails, redact_phones=redact_phones)
+    if isinstance(value, list):
+        return [redact_value(v, extra_patterns, redact_emails=redact_emails, redact_phones=redact_phones) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value(v, extra_patterns, redact_emails=redact_emails, redact_phones=redact_phones) for v in value)
+    if isinstance(value, dict):
+        return {
+            k: redact_value(v, extra_patterns, redact_emails=redact_emails, redact_phones=redact_phones)
+            for k, v in value.items()
+        }
+    return value
 
 
 @dataclass
@@ -105,24 +136,49 @@ class PolicyHook(BaseHook):
 
 
 class RedactionHook(BaseHook):
-    """Sanitizes secrets and optional PII before LLM calls and after tool outputs."""
+    """Sanitizes secrets and optional PII across LLM prompts, tool arguments, tool outputs, and traces."""
 
     def __init__(
         self,
         *,
         extra_patterns: list[tuple[str, str]] | None = None,
         redact_emails: bool = False,
+        redact_phones: bool = False,
     ) -> None:
         self.extra_patterns = list(extra_patterns or [])
         self.redact_emails = redact_emails
+        self.redact_phones = redact_phones
 
     def _clean(self, text: str) -> str:
-        return redact_text(text, self.extra_patterns or None, redact_emails=self.redact_emails)
+        return redact_text(
+            text,
+            self.extra_patterns or None,
+            redact_emails=self.redact_emails,
+            redact_phones=self.redact_phones,
+        )
+
+    def sanitize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return redact_value(
+            payload,
+            self.extra_patterns or None,
+            redact_emails=self.redact_emails,
+            redact_phones=self.redact_phones,
+        )
 
     def before_llm(self, step: int, messages: list[Message]) -> None:
         for msg in messages:
             if msg.content:
                 msg.content = self._clean(msg.content)
+            if msg.tool_calls:
+                msg.tool_calls = [
+                    ToolCall(
+                        id=tc.id,
+                        name=tc.name,
+                        arguments=self.sanitize_payload(tc.arguments),
+                        metadata=dict(tc.metadata),
+                    )
+                    for tc in msg.tool_calls
+                ]
 
     def after_tool(self, step: int, result: ToolResult) -> None:
         if result.output:

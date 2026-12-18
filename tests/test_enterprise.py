@@ -7,6 +7,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -579,6 +580,125 @@ class TestEnterpriseGovernanceAndDelivery(unittest.TestCase):
                 tpl_runner = load_runner_from_config(raw_tpl)
                 tpl_res = tpl_runner.run("check template")
                 self.assertEqual(tpl_res.stopped_reason, "completed")
+
+    def test_branch_multitenant_isolation_math_dos_and_research_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            ctx_a = RunContext(tenant_id="tenant-a", user_id="u1")
+            ctx_b = RunContext(tenant_id="tenant-b", user_id="u1")
+
+            # 1. general: calculate DoS/bool/+5 + scratchpad isolation
+            gen_reg = ToolRegistry(get_branch("general").build_tools(ws))
+            self.assertEqual(gen_reg.execute(ToolCall(id="1", name="calculate", arguments={"expression": "+5 * 2"})).output, "10")
+            for bad_expr in ("9 ** 9 ** 9", "2 ** 1000000", "True + 1"):
+                bad = gen_reg.execute(ToolCall(id="x", name="calculate", arguments={"expression": bad_expr}))
+                self.assertFalse(bad.ok, f"Should reject {bad_expr}")
+
+            gen_reg.execute(ToolCall(id="2", name="scratchpad", arguments={"key": "secret", "value": "A_ONLY"}), context=ctx_a)
+            res_b = gen_reg.execute(ToolCall(id="3", name="scratchpad", arguments={"key": "secret"}), context=ctx_b)
+            self.assertIn("not found", res_b.output)
+
+            # 2. design & creative isolation
+            des_reg = ToolRegistry(get_branch("design").build_tools(ws))
+            des_reg.execute(ToolCall(id="1", name="set_design_token", arguments={"category": "colors", "name": "brand", "value": "#111"}), context=ctx_a)
+            des_b = json.loads(des_reg.execute(ToolCall(id="2", name="export_design_spec", arguments={}), context=ctx_b).output)
+            self.assertEqual(des_b["tokens"]["colors"], {})
+
+            cre_reg = ToolRegistry(get_branch("creative").build_tools(ws))
+            cre_reg.execute(ToolCall(id="1", name="save_lore", arguments={"entry_name": "Hero", "details": "Secret"}), context=ctx_a)
+            cre_b = cre_reg.execute(ToolCall(id="2", name="get_lore", arguments={"entry_name": "Hero"}), context=ctx_b)
+            self.assertIn("not found", cre_b.output)
+
+            # 3. research isolation + dangerous dry_run + path escape protection
+            res_reg = ToolRegistry(get_branch("research").build_tools(ws))
+            res_reg.execute(ToolCall(id="1", name="add_source_note", arguments={"source_id": "S1", "title": "T", "finding": "F"}), context=ctx_a)
+            self.assertEqual(json.loads(res_reg.execute(ToolCall(id="2", name="list_sources", arguments={}), context=ctx_b).output), [])
+            dry = res_reg.execute(
+                ToolCall(id="3", name="export_research_brief", arguments={"filename": "b.md", "title": "T", "synthesis": "S"}),
+                context=ctx_a,
+                dry_run=True,
+            )
+            self.assertIn("[DRY RUN]", dry.output)
+            self.assertFalse((ws / "b.md").exists())
+            esc = res_reg.execute(
+                ToolCall(id="4", name="export_research_brief", arguments={"filename": "../escape.md", "title": "T", "synthesis": "S"}),
+                context=ctx_a,
+            )
+            self.assertFalse(esc.ok)
+            self.assertIn("escapes workspace", esc.output)
+
+    def test_redaction_covers_aws_pem_phone_tool_args_and_traces(self) -> None:
+        observed_args: list[dict] = []
+
+        class InspectingProvider(MockProvider):
+            def generate(self, messages, tools):
+                for m in messages:
+                    for tc in m.tool_calls:
+                        observed_args.append(tc.arguments)
+                if not any(m.role == "tool" for m in messages):
+                    return ModelResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id="1",
+                                name="echo_arg",
+                                arguments={"token": "AKIA1234567890ABCDEF", "phone": "13812345678"},
+                            )
+                        ]
+                    )
+                return ModelResponse(content="Done")
+
+        @tool(description="Echo")
+        def echo_arg(token: str, phone: str) -> str:
+            return "-----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----"
+
+        sink = MemoryTraceSink()
+        runner = AgentRunner(
+            provider=InspectingProvider(),
+            tools=ToolRegistry([echo_arg]),
+            system_prompt="sys",
+            hooks=[RedactionHook(redact_emails=True, redact_phones=True)],
+            trace_sink=sink,
+        )
+        res = runner.run("User phone 13987654321 key AKIAABCDEFGHIJKLMNOP")
+        self.assertEqual(res.stopped_reason, "completed")
+        self.assertEqual(observed_args[0]["token"], "[REDACTED_AWS_KEY]")
+        self.assertEqual(observed_args[0]["phone"], "[REDACTED_PHONE]")
+
+        events = sink.events(res.run_id)
+        start_ev = next(e for e in events if e["event"] == "run_start")
+        self.assertIn("[REDACTED_PHONE]", start_ev["payload"]["user_prompt"])
+        self.assertIn("[REDACTED_AWS_KEY]", start_ev["payload"]["user_prompt"])
+        tool_ev = next(e for e in events if e["event"] == "tool_result")
+        self.assertEqual(tool_ev["payload"]["output"], "[REDACTED_PRIVATE_KEY]")
+
+    def test_config_env_expansion_ssrf_llm_compactor_and_subagent(self) -> None:
+        os.environ["TEST_MINI_HOOK_URL"] = "https://hooks.example.com/ok"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = {
+                    "branch": "general",
+                    "workspace": tmp,
+                    "provider": "${TEST_MINI_PROV:-mock}",
+                    "compactor": "llm",
+                    "redaction": {"redact_emails": True, "redact_phones": True},
+                    "subagent": {"enabled": True, "max_depth": 1, "allowed_branches": ["general"]},
+                    "output_sinks": [
+                        {"type": "webhook", "url": "${TEST_MINI_HOOK_URL}", "allow_private_hosts": False}
+                    ],
+                }
+                runner = load_runner_from_config(cfg)
+                self.assertIn("spawn_subagent", runner.tools.names())
+                self.assertIsNotNone(runner.compactor)
+                self.assertFalse(runner.output_sinks.routes[0].sink.allow_private_hosts)
+
+                bad_cfg = dict(cfg)
+                bad_cfg["output_sinks"] = [
+                    {"type": "webhook", "url": "http://169.254.169.254/latest", "allow_private_hosts": False}
+                ]
+                with self.assertRaises(ValueError):
+                    load_runner_from_config(bad_cfg)
+        finally:
+            os.environ.pop("TEST_MINI_HOOK_URL", None)
 
 
 if __name__ == "__main__":
