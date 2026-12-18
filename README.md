@@ -12,7 +12,9 @@
   - `RunContext`：透传 `tenant_id` / `user_id` / `roles` / `trace_id`，工具自动依赖注入且不暴露给模型 Schema。
   - `PolicyHook` + **可暂停/恢复审批流（Pause/Resume HITL）**：按租户/角色/参数规则执行 `allow / deny / require_approval`，服务侧可返回 `waiting_approval` 并持久挂起，审批后通过 `runner.resume()` 无缝续跑。
   - `RedactionHook`：发模型前与工具返回后自动脱敏 API Key / Bearer Token / 邮箱等敏感信息。
-- **可控执行与契约输出（Runtime Control）**：`run_stream()` 实时事件流、`CancelToken` 协同取消、`max_total_tokens` / `max_cost_usd` 硬预算熔断、只读工具并发执行、`response_schema` 结构化 JSON 校验与自纠错重试。
+- **确定性结果交付（`OutputSink` / `DeliveryPipeline`）**：任务结束后自动按模板归档（Markdown / JSON / JSONL / CSV / Text）或推送至 Webhook / 飞书 / 企微 / 钉钉（带 `X-Idempotency-Key`、HMAC-SHA256 签名与重试），并支持按 `completed` / `waiting_approval` / `error` 状态路由。
+- **可控执行、SSE 流式与异步接入（Runtime Control & Async）**：`run_stream()` / `arun()` / `arun_stream()` 实时输出逐 token `text_delta` 事件流、`CancelToken` 协同取消、`dry_run` 演练与工具调用幂等防重、`max_total_tokens` / `max_cost_usd` 硬预算熔断、只读工具并发执行、`response_schema` 结构化 JSON 校验与自纠错重试。
+- **上下文工程与可插拔存储（Compaction & Storage）**：支持 `summarize_messages` / `make_llm_compactor` 长程对话压缩，超长工具输出自动转存 `ArtifactStore` 并提供 `read_artifact` 按需分页读取；抽象 `SessionStore` / `TraceSink` 协议（内置 Memory 与 File 实现）。
 - **可扩展原语（Subagent + Skills + MCP）**：
   - `create_subagent_tool`：深度与预算受控的子智能体委派（独立上下文、透传租户与 `trace_id`）。
   - `SkillRegistry`：零依赖发现 `SKILL.md` 并生成轻量索引 + `load_skill` 按需加载 SOP。
@@ -36,7 +38,8 @@ agent_harness/
 │   ├── skills.py       # SKILL.md 发现与按需加载工具
 │   ├── mcp.py          # 零依赖 stdio JSON-RPC 2.0 MCP 客户端
 │   ├── evals.py        # EvalSuite 回归评测报表与版本对比门禁
-│   ├── runner.py       # run_stream / resume_stream / 并发只读工具 / 预算与循环熔断
+│   ├── runner.py       # run_stream / arun / arun_stream / resume_stream / 幂等 / dry-run / 交付
+│   ├── delivery.py     # OutputSink, File/Webhook/飞书/企微/钉钉, DeliveryPipeline
 │   └── trace.py        # JSONL 轨迹回放与基础评测
 ├── providers/          # OpenAI 兼容层、Anthropic、Gemini、Mock、ProviderRouter & CostLedger
 ├── branches/           # 5 大场景预设：general / coding / design / creative / research
@@ -145,13 +148,47 @@ diff = compare_reports(baseline_report, report, min_pass_rate=0.95)
 assert diff.gate_passed, diff.to_markdown()
 ```
 
-### 4. 命令行使用
+### 4. 结果交付、SSE 流式与异步调用（v0.5）
+
+```python
+import asyncio
+from agent_harness import (
+    DeliveryPipeline,
+    DeliveryRoute,
+    FileOutputSink,
+    feishu_webhook_sink,
+    summarize_messages,
+)
+
+pipeline = DeliveryPipeline([
+    DeliveryRoute(
+        FileOutputSink("outputs/{tenant_id}/{date}_{run_id}.md", fmt="markdown"),
+        on_reasons=("completed",),
+    ),
+    DeliveryRoute(
+        feishu_webhook_sink("https://open.feishu.cn/open-apis/bot/v2/hook/xxx"),
+        on_reasons=("completed", "waiting_approval", "error"),
+    ),
+])
+
+runner.output_sinks = pipeline
+runner.compactor = summarize_messages
+
+async def run_async():
+    res = await runner.arun("生成今日运维巡检简报", stream_tokens=True)
+    print(res.deliveries)
+
+asyncio.run(run_async())
+```
+
+### 5. 命令行使用
 
 在项目根目录创建 `.env`（参考 `.env.example`，CLI 会自动加载）：
 
 ```bash
 python -m agent_harness --list-branches
-python -m agent_harness --branch coding --provider deepseek:deepseek-chat "检查当前目录结构并总结"
+python -m agent_harness --branch coding --provider deepseek:deepseek-chat --stream --output "outputs/{run_id}.md" "检查当前目录结构并总结"
+python -m agent_harness --branch coding --provider deepseek:deepseek-chat --dry-run "试运行重构计划"
 python -m agent_harness --branch coding --provider deepseek:deepseek-chat --session traces/dev.session.jsonl --interactive
 python -m agent_harness --replay traces/<run_id>.jsonl
 ```

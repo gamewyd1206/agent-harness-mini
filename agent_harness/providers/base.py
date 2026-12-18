@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import json
-from typing import Any
+from typing import Any, Iterator
 from urllib import error, request
 
 from ..core.tools import ToolSpec
@@ -65,9 +65,49 @@ def post_json(
         raise ProviderHTTPError(exc.code, url, detail, retry_after=retry_after) from exc
 
 
+def post_sse(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout_s: float = 60.0,
+) -> Iterator[tuple[str | None, str]]:
+    """Minimal stdlib HTTP POST returning parsed Server-Sent Events (event_name, data)."""
+    body = json.dumps(payload).encode("utf-8")
+    merged_headers = {"Accept": "text/event-stream", **headers}
+    req = request.Request(url, data=body, headers=merged_headers, method="POST")
+    try:
+        with request.urlopen(req, timeout=timeout_s) as resp:
+            event_name: str | None = None
+            data_lines: list[str] = []
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line == "":
+                    if data_lines:
+                        yield event_name, "\n".join(data_lines)
+                        event_name = None
+                        data_lines = []
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+            if data_lines:
+                yield event_name, "\n".join(data_lines)
+    except error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        retry_after = _parse_retry_after(exc.headers)
+        raise ProviderHTTPError(exc.code, url, detail, retry_after=retry_after) from exc
+
+
 class BaseProvider(ABC):
     name: str = "base"
 
     @abstractmethod
     def generate(self, messages: list[Message], tools: list[ToolSpec]) -> ModelResponse:
         """Send messages and tool definitions to the model and return a normalized ModelResponse."""
+
+    def generate_stream(self, messages: list[Message], tools: list[ToolSpec]) -> Iterator[str | ModelResponse]:
+        """Yield text deltas (str) followed by the final normalized ModelResponse."""
+        yield self.generate(messages, tools)

@@ -7,9 +7,12 @@ import inspect
 import json
 import threading
 import time
-from typing import Annotated, Any, Callable, Literal, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, get_args, get_origin, get_type_hints
 
 from .types import RunContext, ToolCall, ToolResult
+
+if TYPE_CHECKING:
+    from .storage import ArtifactStore
 
 
 _PYTHON_TYPE_TO_JSON: dict[Any, str] = {
@@ -175,6 +178,7 @@ class ToolSpec:
     func: Callable[..., Any]
     dangerous: bool = False
     timeout_s: float = 15.0
+    idempotent: bool = False
 
     def to_openai_schema(self) -> dict[str, Any]:
         return {
@@ -207,6 +211,7 @@ def tool(
     *,
     dangerous: bool = False,
     timeout_s: float = 15.0,
+    idempotent: bool = False,
 ) -> Callable[[Callable[..., Any]], ToolSpec]:
     """Decorator to turn a plain Python function into a ToolSpec."""
 
@@ -221,17 +226,25 @@ def tool(
             func=func,
             dangerous=dangerous,
             timeout_s=timeout_s,
+            idempotent=idempotent,
         )
 
     return decorator
 
 
 class ToolRegistry:
-    """Stores and executes tools with validation, non-blocking timeout, truncation, and exception isolation."""
+    """Stores and executes tools with validation, non-blocking timeout, dry-run, artifact offloading, and isolation."""
 
-    def __init__(self, tools: list[ToolSpec] | None = None, *, max_output_chars: int = 12000) -> None:
+    def __init__(
+        self,
+        tools: list[ToolSpec] | None = None,
+        *,
+        max_output_chars: int = 12000,
+        artifact_store: ArtifactStore | None = None,
+    ) -> None:
         self._tools: dict[str, ToolSpec] = {}
         self.max_output_chars = max_output_chars
+        self.artifact_store = artifact_store
         if tools:
             for spec in tools:
                 self.register(spec)
@@ -251,7 +264,13 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self._tools.keys())
 
-    def execute(self, call: ToolCall, *, context: RunContext | None = None) -> ToolResult:
+    def execute(
+        self,
+        call: ToolCall,
+        *,
+        context: RunContext | None = None,
+        dry_run: bool = False,
+    ) -> ToolResult:
         start = time.perf_counter()
         spec = self._tools.get(call.name)
         if spec is None:
@@ -282,6 +301,15 @@ class ToolRegistry:
                 name=call.name,
                 output=f"Error: Invalid arguments for '{call.name}': {validation_err}",
                 ok=False,
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+            )
+
+        if dry_run and spec.dangerous:
+            return ToolResult(
+                tool_call_id=call.id,
+                name=call.name,
+                output=f"[DRY RUN] Would execute '{call.name}' with args: {json.dumps(args, ensure_ascii=False)}",
+                ok=True,
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
 
@@ -322,11 +350,15 @@ class ToolRegistry:
             )
 
         raw_out = result_box[0] if result_box else ""
-        if isinstance(raw_out, (dict, list)):
-            text_out = json.dumps(raw_out, ensure_ascii=False, indent=2)
-        else:
-            text_out = str(raw_out)
-        text_out = truncate_output(text_out, self.max_output_chars)
+        text_out = json.dumps(raw_out, ensure_ascii=False, indent=2) if isinstance(raw_out, (dict, list)) else str(raw_out)
+        if self.max_output_chars > 0 and len(text_out) > self.max_output_chars:
+            truncated = truncate_output(text_out, self.max_output_chars)
+            if self.artifact_store is not None:
+                tenant = context.tenant_id if context else "default"
+                artifact_id = self.artifact_store.put(call.name, text_out, tenant_id=tenant)
+                text_out = f"{truncated}\n[full output stored as artifact: {artifact_id}]"
+            else:
+                text_out = truncated
         return ToolResult(
             tool_call_id=call.id,
             name=call.name,

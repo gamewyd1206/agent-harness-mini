@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -14,16 +17,22 @@ import unittest
 from agent_harness import (
     AgentRunner,
     AnthropicProvider,
+    CallbackOutputSink,
     CancelToken,
     ConfirmDangerousToolHook,
     ContextManager,
     CostLedger,
+    DeliveryPipeline,
+    DeliveryRoute,
     EvalCase,
     EvalReport,
     EvalSuite,
     Event,
+    FileArtifactStore,
+    FileOutputSink,
     FileSessionStore,
     GeminiProvider,
+    MemoryArtifactStore,
     MemorySessionStore,
     MemoryTraceSink,
     Message,
@@ -45,16 +54,23 @@ from agent_harness import (
     ToolCall,
     ToolRegistry,
     Usage,
+    WebhookOutputSink,
     compare_reports,
+    create_artifact_read_tool,
     create_provider,
     create_subagent_tool,
+    dingtalk_webhook_sink,
     evaluate_case,
+    feishu_webhook_sink,
     format_trace_summary,
     get_branch,
     list_branches,
     load_dotenv,
+    make_llm_compactor,
+    summarize_messages,
     tool,
     truncate_output,
+    wecom_webhook_sink,
 )
 
 
@@ -1067,6 +1083,253 @@ for line in sys.stdin:
 
         diff_ok = compare_reports(base_report, base_report, min_pass_rate=1.0)
         self.assertTrue(diff_ok.gate_passed)
+
+
+class TestV05ProductionDeliveryAndStreaming(unittest.TestCase):
+    def test_file_and_callback_output_sinks_templates_and_csv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            md_sink = FileOutputSink(Path(tmp) / "{tenant_id}" / "{branch}_{run_id}.md", fmt="markdown")
+            csv_sink = FileOutputSink(Path(tmp) / "summary.csv", fmt="csv")
+            seen_ids: list[str] = []
+            cb_sink = CallbackOutputSink(lambda r: seen_ids.append(r.run_id) or "cb_ok")
+
+            runner = AgentRunner(
+                provider=MockProvider(scripted_responses=[ModelResponse(content="Daily report ready")]),
+                tools=ToolRegistry(),
+                system_prompt="sys",
+                branch_name="ops",
+                output_sinks=[md_sink, csv_sink, cb_sink],
+                trace_dir=None,
+            )
+            # Include path traversal characters in tenant_id to verify sanitization
+            ctx = RunContext(tenant_id="../acme/prod", user_id="u1")
+            res1 = runner.run("report 1", context=ctx)
+            self.assertEqual(len(res1.deliveries), 3)
+            self.assertTrue(all(d.ok for d in res1.deliveries))
+            self.assertEqual(seen_ids, [res1.run_id])
+
+            md_path = Path(res1.deliveries[0].target)
+            self.assertTrue(md_path.exists())
+            self.assertTrue(str(md_path.resolve()).startswith(str(Path(tmp).resolve())))
+            self.assertIn("Daily report ready", md_path.read_text(encoding="utf-8"))
+
+            runner.provider = MockProvider(scripted_responses=[ModelResponse(content="Second report")])
+            runner.run("report 2", context=ctx)
+            csv_lines = (Path(tmp) / "summary.csv").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(csv_lines), 3)  # header + 2 rows
+            self.assertTrue(csv_lines[0].startswith("run_id,branch,tenant_id"))
+
+    def test_webhook_hmac_retry_im_bots_and_delivery_pipeline_routing(self) -> None:
+        calls: list[tuple[str, dict, dict]] = []
+
+        def flaky_post(url, payload, headers, timeout_s):
+            calls.append((url, payload, headers))
+            if url.endswith("/flaky") and len([c for c in calls if c[0].endswith("/flaky")]) == 1:
+                raise ProviderHTTPError(503, url, "busy")
+            return {"ok": True}
+
+        webhook = WebhookOutputSink(
+            "https://hooks.example.com/flaky",
+            secret="my-secret",
+            http_post=flaky_post,
+            max_retries=2,
+        )
+        feishu = feishu_webhook_sink("https://open.feishu.cn/hook", http_post=flaky_post)
+        wecom = wecom_webhook_sink("https://qyapi.weixin.qq.com/hook", http_post=flaky_post)
+        ding = dingtalk_webhook_sink("https://oapi.dingtalk.com/hook", http_post=flaky_post)
+
+        def broken_cb(_res):
+            raise RuntimeError("downstream offline")
+
+        pipeline = DeliveryPipeline([
+            DeliveryRoute(webhook, on_reasons=("completed",)),
+            DeliveryRoute(feishu, on_reasons=("completed",)),
+            DeliveryRoute(wecom, on_reasons=("completed",)),
+            DeliveryRoute(ding, on_reasons=("completed",)),
+            DeliveryRoute(CallbackOutputSink(broken_cb, name="broken"), on_reasons=("completed",)),
+            DeliveryRoute(CallbackOutputSink(lambda _r: "only_err", name="err_alert"), on_reasons=("error",)),
+        ])
+
+        runner = AgentRunner(
+            provider=MockProvider(scripted_responses=[ModelResponse(content="All systems green")]),
+            tools=ToolRegistry(),
+            system_prompt="sys",
+            output_sinks=pipeline,
+            trace_dir=None,
+        )
+        res = runner.run("status")
+        receipts = {r.sink_name: r for r in res.deliveries}
+        self.assertTrue(receipts["webhook"].ok)
+        self.assertEqual(receipts["webhook"].attempts, 2)
+        self.assertTrue(receipts["feishu"].ok)
+        self.assertTrue(receipts["wecom"].ok)
+        self.assertTrue(receipts["dingtalk"].ok)
+        self.assertFalse(receipts["broken"].ok)
+        self.assertTrue(receipts["err_alert"].skipped)
+
+        # Verify HMAC-SHA256 signature & Idempotency-Key
+        wh_url, wh_payload, wh_headers = next(c for c in calls if c[0].endswith("/flaky"))
+        self.assertEqual(wh_headers["X-Idempotency-Key"], res.run_id)
+        canonical = json.dumps(wh_payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        expected_sig = "sha256=" + hmac.new(b"my-secret", canonical, hashlib.sha256).hexdigest()
+        self.assertEqual(wh_headers["X-Signature-256"], expected_sig)
+
+        # Verify IM payload formats
+        feishu_payload = next(p for u, p, _h in calls if "feishu" in u)
+        self.assertEqual(feishu_payload["msg_type"], "interactive")
+        wecom_payload = next(p for u, p, _h in calls if "weixin" in u)
+        self.assertEqual(wecom_payload["msg_type"], "markdown")
+        ding_payload = next(p for u, p, _h in calls if "dingtalk" in u)
+        self.assertEqual(ding_payload["msgtype"], "markdown")
+
+    def test_dry_run_and_tool_call_idempotency_dedupe(self) -> None:
+        side_effects: list[str] = []
+
+        @tool(description="Read value.")
+        def read_val(k: str) -> str:
+            side_effects.append(f"read:{k}")
+            return f"v={k}"
+
+        @tool(description="Mutate value.", dangerous=True)
+        def write_val(k: str) -> str:
+            side_effects.append(f"write:{k}")
+            return "written"
+
+        reg = ToolRegistry([read_val, write_val])
+        p_dry = MockProvider(
+            scripted_responses=[
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="c1", name="read_val", arguments={"k": "a"}),
+                        ToolCall(id="c2", name="write_val", arguments={"k": "a"}),
+                    ]
+                ),
+                ModelResponse(content="Dry run finished"),
+            ]
+        )
+        runner = AgentRunner(provider=p_dry, tools=reg, system_prompt="sys", dry_run=True, trace_dir=None)
+        res_dry = runner.run("test dry run")
+        self.assertEqual(res_dry.stopped_reason, "completed")
+        self.assertEqual(side_effects, ["read:a"])  # dangerous write was NOT executed
+        tool_outputs = [m.content for m in res_dry.messages if m.role == "tool"]
+        self.assertIn("[DRY RUN]", tool_outputs[1])
+
+        # Idempotency dedupe when same call_id appears again in resumed session
+        side_effects.clear()
+        sess = Session(messages=[
+            Message(role="user", content="prev"),
+            Message(role="tool", content="cached_v", tool_call_id="dup_1", name="read_val"),
+        ])
+        p_dedupe = MockProvider(
+            scripted_responses=[
+                ModelResponse(tool_calls=[ToolCall(id="dup_1", name="read_val", arguments={"k": "x"})]),
+                ModelResponse(content="Used cached"),
+            ]
+        )
+        runner2 = AgentRunner(provider=p_dedupe, tools=reg, system_prompt="sys", trace_dir=None)
+        res_dedupe = runner2.run("again", session=sess)
+        self.assertEqual(res_dedupe.stopped_reason, "completed")
+        self.assertEqual(side_effects, [])
+        self.assertEqual(res_dedupe.messages[-2].content, "cached_v")
+
+    def test_context_compaction_and_artifact_offloading(self) -> None:
+        # 1. ContextManager compaction (deterministic & LLM compactor)
+        ctx = ContextManager("Sys", max_tokens=70, compactor=summarize_messages)
+        ctx.add(Message(role="user", content="MAIN GOAL"))
+        ctx.add(Message(role="assistant", content="Step 1 note " + ("a" * 160)))
+        ctx.add(Message(role="user", content="Followup 1 " + ("b" * 160)))
+        ctx.add(Message(role="user", content="Latest step"))
+        msgs = ctx.messages()
+        self.assertEqual(msgs[1].content, "MAIN GOAL")
+        self.assertTrue(any("[Compacted History]" in m.content for m in msgs))
+
+        llm_compactor = make_llm_compactor(MockProvider(scripted_responses=[ModelResponse(content="LLM compact summary")]))
+        ctx_llm = ContextManager("Sys", max_tokens=70, compactor=llm_compactor)
+        ctx_llm.add(Message(role="user", content="MAIN GOAL"))
+        ctx_llm.add(Message(role="assistant", content="Long turn " + ("x" * 240)))
+        ctx_llm.add(Message(role="user", content="Latest"))
+        self.assertTrue(any("LLM compact summary" in m.content for m in ctx_llm.messages()))
+
+        # 2. ArtifactStore offloading & read_artifact tool
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FileArtifactStore(tmp)
+            mem_store = MemoryArtifactStore()
+            self.assertIsNone(mem_store.get("missing"))
+
+            @tool(description="Dump huge text.")
+            def dump_big() -> str:
+                return "HEAD-" + ("M" * 400) + "-TAIL"
+
+            read_art = create_artifact_read_tool(store)
+            reg = ToolRegistry([dump_big, read_art], max_output_chars=120, artifact_store=store)
+            out = reg.execute(ToolCall(id="1", name="dump_big", arguments={}), context=RunContext(tenant_id="t9"))
+            self.assertTrue(out.ok)
+            self.assertIn("[full output stored as artifact:", out.output)
+            art_id = out.output.split("artifact: ")[1].rstrip("]")
+            slice_res = reg.execute(ToolCall(id="2", name="read_artifact", arguments={"artifact_id": art_id, "offset": 0, "max_chars": 10}))
+            self.assertTrue(slice_res.ok)
+            self.assertEqual(slice_res.output, "HEAD-MMMMM")
+
+    def test_sse_token_streaming_and_asyncio_runner(self) -> None:
+        # 1. OpenAICompatProvider.generate_stream (text + chunked tool_calls)
+        def fake_openai_sse(url, payload, headers, timeout_s):
+            self.assertTrue(payload["stream"])
+            yield None, json.dumps({"choices": [{"delta": {"content": "Hel"}}]})
+            yield None, json.dumps({"choices": [{"delta": {"content": "lo"}}]})
+            yield None, json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "pi", "arguments": '{"a":'}}]}}]})
+            yield None, json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "ng", "arguments": " 1}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}})
+            yield None, "[DONE]"
+
+        oai = OpenAICompatProvider(model="gpt-4o-mini", api_key="k", http_stream=fake_openai_sse)
+        oai_chunks = list(oai.generate_stream([Message(role="user", content="hi")], []))
+        self.assertEqual([c for c in oai_chunks if isinstance(c, str)], ["Hel", "lo"])
+        oai_resp = oai_chunks[-1]
+        self.assertIsInstance(oai_resp, ModelResponse)
+        self.assertEqual(oai_resp.content, "Hello")
+        self.assertEqual(oai_resp.tool_calls[0].name, "ping")
+        self.assertEqual(oai_resp.tool_calls[0].arguments, {"a": 1})
+
+        # 2. AnthropicProvider.generate_stream
+        def fake_ant_sse(url, payload, headers, timeout_s):
+            self.assertTrue(payload["stream"])
+            yield "message_start", json.dumps({"type": "message_start", "message": {"usage": {"input_tokens": 11}}})
+            yield "content_block_delta", json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi "}})
+            yield "content_block_start", json.dumps({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "tu_9", "name": "ping"}})
+            yield "content_block_delta", json.dumps({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"x": 2}'}})
+            yield "message_delta", json.dumps({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 6}})
+
+        ant = AnthropicProvider(model="claude-sonnet-4-20250514", api_key="k", http_stream=fake_ant_sse)
+        ant_chunks = list(ant.generate_stream([Message(role="user", content="hi")], []))
+        self.assertEqual([c for c in ant_chunks if isinstance(c, str)], ["Hi "])
+        ant_resp = ant_chunks[-1]
+        self.assertEqual(ant_resp.tool_calls[0].id, "tu_9")
+        self.assertEqual(ant_resp.tool_calls[0].arguments, {"x": 2})
+        self.assertEqual(ant_resp.usage.total_tokens, 17)
+
+        # 3. AgentRunner.arun & arun_stream with stream_tokens=True
+        async def _run_async() -> None:
+            runner = AgentRunner(
+                provider=MockProvider(scripted_responses=[ModelResponse(content="Streaming async hello world!")]),
+                tools=ToolRegistry(),
+                system_prompt="sys",
+                stream_tokens=True,
+                trace_dir=None,
+            )
+            streamed_events = [ev async for ev in runner.arun_stream("hi")]
+            deltas = [e.data["delta"] for e in streamed_events if e.type == "text_delta"]
+            self.assertEqual("".join(deltas), "Streaming async hello world!")
+            self.assertEqual(streamed_events[-1].type, "run_end")
+
+            runner2 = AgentRunner(
+                provider=MockProvider(scripted_responses=[ModelResponse(content="Async result")]),
+                tools=ToolRegistry(),
+                system_prompt="sys",
+                trace_dir=None,
+            )
+            res = await runner2.arun("hi")
+            self.assertEqual(res.final_output, "Async result")
+
+        asyncio.run(_run_async())
 
 
 if __name__ == "__main__":

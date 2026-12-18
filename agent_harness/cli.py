@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from .branches import get_branch, list_branches
-from .core import ConsoleLoggerHook, Session, format_trace_summary
+from .core import ConsoleLoggerHook, DeliveryPipeline, FileOutputSink, OutputSink, Session, WebhookOutputSink, format_trace_summary
 from .providers import create_provider, load_dotenv
 
 
@@ -28,6 +28,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-i", "--interactive", action="store_true", help="Start an interactive multi-turn REPL")
     parser.add_argument("--max-steps", type=int, default=None, help="Override max steps per turn")
     parser.add_argument("--max-tokens", type=int, default=None, help="Stop early if total tokens exceed this budget")
+    parser.add_argument("--output", default=None, help="Deliver final RunResult to file path template (e.g. outputs/{run_id}.md)")
+    parser.add_argument("--output-format", default="markdown", choices=["markdown", "json", "text", "jsonl", "csv"], help="Output format for --output")
+    parser.add_argument("--webhook", default=None, help="Deliver final RunResult JSON payload to an HTTP webhook URL")
+    parser.add_argument("--dry-run", action="store_true", help="Simulate dangerous tools without executing side effects")
+    parser.add_argument("--stream", action="store_true", help="Stream model text deltas live to stdout")
     parser.add_argument("--auto-approve", action="store_true", help="Skip interactive confirmation for dangerous tools")
     parser.add_argument("--list-branches", action="store_true", help="List available scenario branches and exit")
     parser.add_argument("--replay", default=None, help="Inspect a saved JSONL trace file and exit")
@@ -56,6 +61,12 @@ def main(argv: list[str] | None = None) -> int:
         session_path = Path(args.session)
         session = Session.load(session_path) if session_path.exists() else Session(branch=args.branch, path=session_path)
 
+    sinks: list[OutputSink] = []
+    if args.output:
+        sinks.append(FileOutputSink(args.output, fmt=args.output_format))
+    if args.webhook:
+        sinks.append(WebhookOutputSink(args.webhook))
+
     runner = branch.create_runner(
         provider=provider,
         workspace=args.workspace,
@@ -65,14 +76,33 @@ def main(argv: list[str] | None = None) -> int:
         max_steps=args.max_steps,
         max_total_tokens=args.max_tokens,
     )
+    runner.dry_run = args.dry_run
+    runner.stream_tokens = args.stream
+    if sinks:
+        runner.output_sinks = DeliveryPipeline(sinks)
 
     def _run_turn(prompt_text: str) -> None:
-        result = runner.run(prompt_text, session=session)
-        print("\n=== Final Output ===")
-        print(result.final_output)
+        streamed = False
+
+        def _on_event(ev) -> None:
+            nonlocal streamed
+            if args.stream and ev.type == "text_delta":
+                if not streamed:
+                    print("\n=== Streaming Output ===")
+                    streamed = True
+                print(ev.data.get("delta", ""), end="", flush=True)
+
+        result = runner.run(prompt_text, session=session, on_event=_on_event if args.stream else None)
+        if streamed:
+            print()
+        else:
+            print("\n=== Final Output ===")
+            print(result.final_output)
         print(f"\n[run_id={result.run_id} | branch={result.branch} | steps={result.steps} | reason={result.stopped_reason} | tokens={result.usage.total_tokens}]")
         if result.trace_path:
             print(f"[trace={result.trace_path}]")
+        for receipt in result.deliveries:
+            print(f"[delivery:{receipt.sink_name} ok={receipt.ok} target={receipt.target} detail={receipt.detail}]")
 
     if args.prompt:
         _run_turn(args.prompt)

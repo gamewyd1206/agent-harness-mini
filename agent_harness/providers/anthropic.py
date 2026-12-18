@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from ..core.tools import ToolSpec
 from ..core.types import Message, ModelResponse, ToolCall, Usage
-from .base import BaseProvider, post_json
+from .base import BaseProvider, post_json, post_sse
 
 
 class AnthropicProvider(BaseProvider):
@@ -23,6 +24,7 @@ class AnthropicProvider(BaseProvider):
         timeout_s: float = 60.0,
         enable_prompt_caching: bool = False,
         http_post: Callable[..., dict[str, Any]] = post_json,
+        http_stream: Callable[..., Iterator[tuple[str | None, str]]] = post_sse,
     ) -> None:
         self.model = model
         self.api_key = api_key or os.getenv("ANTHROPIC_API_KEY", "")
@@ -31,6 +33,7 @@ class AnthropicProvider(BaseProvider):
         self.timeout_s = timeout_s
         self.enable_prompt_caching = enable_prompt_caching
         self.http_post = http_post
+        self.http_stream = http_stream
         self.name = f"anthropic:{model}"
 
     @staticmethod
@@ -132,13 +135,84 @@ class AnthropicProvider(BaseProvider):
             raw=data,
         )
 
-    def generate(self, messages: list[Message], tools: list[ToolSpec]) -> ModelResponse:
-        url = f"{self.base_url}/v1/messages"
-        headers = {
+    def _headers(self) -> dict[str, str]:
+        return {
             "Content-Type": "application/json",
             "x-api-key": self.api_key,
             "anthropic-version": "2023-06-01",
         }
+
+    def generate(self, messages: list[Message], tools: list[ToolSpec]) -> ModelResponse:
+        url = f"{self.base_url}/v1/messages"
         payload = self.build_payload(messages, tools)
-        data = self.http_post(url, payload, headers, self.timeout_s)
+        data = self.http_post(url, payload, self._headers(), self.timeout_s)
         return self.parse_response(data)
+
+    def generate_stream(self, messages: list[Message], tools: list[ToolSpec]) -> Iterator[str | ModelResponse]:
+        url = f"{self.base_url}/v1/messages"
+        payload = self.build_payload(messages, tools)
+        payload["stream"] = True
+
+        texts: list[str] = []
+        blocks_by_idx: dict[int, dict[str, Any]] = {}
+        prompt_t = 0
+        comp_t = 0
+        stop_reason = "stop"
+
+        for event_name, raw_data in self.http_stream(url, payload, self._headers(), self.timeout_s):
+            stripped = raw_data.strip()
+            if not stripped or stripped == "[DONE]":
+                continue
+            data = json.loads(stripped)
+            ev = event_name or data.get("type")
+            if ev == "message_start":
+                msg_usage = (data.get("message") or {}).get("usage") or {}
+                prompt_t = int(msg_usage.get("input_tokens", 0))
+            elif ev == "content_block_start":
+                idx = int(data.get("index", 0))
+                blk = data.get("content_block") or {}
+                if blk.get("type") == "tool_use":
+                    blocks_by_idx[idx] = {
+                        "id": blk.get("id", f"toolu_{idx + 1}"),
+                        "name": blk.get("name", ""),
+                        "input_parts": [],
+                    }
+            elif ev == "content_block_delta":
+                idx = int(data.get("index", 0))
+                delta = data.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    piece = str(delta["text"])
+                    texts.append(piece)
+                    yield piece
+                elif delta.get("type") == "input_json_delta" and delta.get("partial_json") is not None:
+                    if idx in blocks_by_idx:
+                        blocks_by_idx[idx]["input_parts"].append(str(delta["partial_json"]))
+            elif ev == "message_delta":
+                delta = data.get("delta") or {}
+                if delta.get("stop_reason"):
+                    stop_reason = str(delta["stop_reason"])
+                u = data.get("usage") or {}
+                if "output_tokens" in u:
+                    comp_t = int(u.get("output_tokens", 0))
+
+        tool_calls: list[ToolCall] = []
+        for _idx, blk in sorted(blocks_by_idx.items()):
+            raw_json = "".join(blk["input_parts"]) or "{}"
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                parsed = {"raw": raw_json}
+            tool_calls.append(
+                ToolCall(
+                    id=blk["id"],
+                    name=blk["name"],
+                    arguments=parsed if isinstance(parsed, dict) else {"value": parsed},
+                )
+            )
+
+        yield ModelResponse(
+            content="".join(texts).strip(),
+            tool_calls=tool_calls,
+            usage=Usage(prompt_tokens=prompt_t, completion_tokens=comp_t, total_tokens=prompt_t + comp_t),
+            finish_reason=stop_reason,
+        )

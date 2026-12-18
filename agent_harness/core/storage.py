@@ -5,9 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 import threading
-from typing import Any, Protocol, runtime_checkable
+from typing import Annotated, Any, Protocol, runtime_checkable
+import uuid
 
 from .session import Session
+from .tools import ToolSpec, tool
 from .trace import TraceRecorder
 from .types import Message, PendingApproval
 
@@ -135,3 +137,77 @@ class FileTraceSink:
 
     def path_for(self, run_id: str) -> str:
         return str(self.trace_dir / f"{run_id}.jsonl")
+
+
+@runtime_checkable
+class ArtifactStore(Protocol):
+    """Stores oversized tool outputs or generated artifacts outside the LLM context window."""
+
+    def put(self, name: str, content: str, *, tenant_id: str = "default") -> str: ...
+
+    def get(self, artifact_id: str) -> str | None: ...
+
+
+class MemoryArtifactStore:
+    """Thread-safe in-memory ArtifactStore."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: dict[str, str] = {}
+
+    def put(self, name: str, content: str, *, tenant_id: str = "default") -> str:
+        safe_name = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in name)[:32] or "artifact"
+        artifact_id = f"{safe_name}_{uuid.uuid4().hex[:8]}"
+        with self._lock:
+            self._items[artifact_id] = content
+        return artifact_id
+
+    def get(self, artifact_id: str) -> str | None:
+        with self._lock:
+            return self._items.get(artifact_id)
+
+
+class FileArtifactStore:
+    """Persists artifacts as UTF-8 text files in a directory."""
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def _path_for(self, artifact_id: str) -> Path:
+        safe_id = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in artifact_id)
+        return self.directory / f"{safe_id}.txt"
+
+    def put(self, name: str, content: str, *, tenant_id: str = "default") -> str:
+        safe_name = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in name)[:32] or "artifact"
+        safe_tenant = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in tenant_id)[:16] or "default"
+        artifact_id = f"{safe_tenant}_{safe_name}_{uuid.uuid4().hex[:8]}"
+        self._path_for(artifact_id).write_text(content, encoding="utf-8")
+        return artifact_id
+
+    def get(self, artifact_id: str) -> str | None:
+        target = self._path_for(artifact_id)
+        if not target.is_file():
+            return None
+        return target.read_text(encoding="utf-8")
+
+
+def create_artifact_read_tool(store: ArtifactStore, tool_name: str = "read_artifact") -> ToolSpec:
+    """Build a read-only tool allowing the agent to inspect slices of stored artifacts."""
+
+    @tool(
+        name=tool_name,
+        description="Read a character slice from a stored artifact by artifact_id.",
+    )
+    def read_artifact(
+        artifact_id: Annotated[str, "Artifact identifier returned when an output was offloaded"],
+        offset: Annotated[int, "0-based character offset"] = 0,
+        max_chars: Annotated[int, "Maximum characters to return"] = 4000,
+    ) -> str:
+        content = store.get(artifact_id)
+        if content is None:
+            raise FileNotFoundError(f"Artifact not found: {artifact_id}")
+        start = max(0, offset)
+        return content[start : start + max(1, max_chars)]
+
+    return read_artifact

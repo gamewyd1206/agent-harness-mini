@@ -210,3 +210,4 @@ class RunResult:
     parsed_output: Any = None
     pending_approval: PendingApproval | None = None
     context: RunContext | None = None
+    deliveries: list[Any] = field(default_factory=list)

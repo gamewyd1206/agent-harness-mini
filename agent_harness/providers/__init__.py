@@ -1,7 +1,7 @@
 """Multi-provider adapters."""
 
 from .anthropic import AnthropicProvider
-from .base import BaseProvider, ProviderHTTPError
+from .base import BaseProvider, ProviderHTTPError, post_json, post_sse
 from .factory import create_provider, load_dotenv
 from .gemini import GeminiProvider
 from .mock import MockProvider
@@ -21,4 +21,6 @@ __all__ = [
     "ProviderRouter",
     "create_provider",
     "load_dotenv",
+    "post_json",
+    "post_sse",
 ]

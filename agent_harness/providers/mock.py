@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Iterator
+
 from ..core.tools import ToolSpec
 from ..core.types import Message, ModelResponse, ToolCall, Usage
 from .base import BaseProvider
@@ -80,3 +82,10 @@ class MockProvider(BaseProvider):
             content=f"[Mock Final Answer] Completed task '{user_msg}'. Tool output observed: {last_tool[:180]}",
             usage=Usage(prompt_tokens=80, completion_tokens=30, total_tokens=110),
         )
+
+    def generate_stream(self, messages: list[Message], tools: list[ToolSpec]) -> Iterator[str | ModelResponse]:
+        resp = self.generate(messages, tools)
+        if resp.content:
+            for i in range(0, len(resp.content), 16):
+                yield resp.content[i : i + 16]
+        yield resp
