@@ -2,10 +2,51 @@
 
 from __future__ import annotations
 
+import base64
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
+import mimetypes
+from pathlib import Path
 import threading
 from typing import Any
 import uuid
+
+
+@dataclass
+class Attachment:
+    """Multimodal attachment (image or document) passed in user messages."""
+
+    media_type: str
+    url: str | None = None
+    data_base64: str | None = None
+    name: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"media_type": self.media_type}
+        if self.url is not None:
+            data["url"] = self.url
+        if self.data_base64 is not None:
+            data["data_base64"] = self.data_base64
+        if self.name:
+            data["name"] = self.name
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Attachment":
+        return cls(
+            media_type=data["media_type"],
+            url=data.get("url"),
+            data_base64=data.get("data_base64"),
+            name=data.get("name", ""),
+        )
+
+    @classmethod
+    def from_file(cls, path: str | Path, media_type: str | None = None) -> "Attachment":
+        file_path = Path(path)
+        guessed, _ = mimetypes.guess_type(file_path.name)
+        resolved_type = media_type or guessed or "application/octet-stream"
+        encoded = base64.b64encode(file_path.read_bytes()).decode("ascii")
+        return cls(media_type=resolved_type, data_base64=encoded, name=file_path.name)
 
 
 @dataclass
@@ -23,6 +64,7 @@ class Message:
     tool_calls: list[ToolCall] = field(default_factory=list)
     tool_call_id: str | None = None
     name: str | None = None
+    attachments: list[Attachment] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"role": self.role, "content": self.content}
@@ -38,6 +80,8 @@ class Message:
             data["tool_call_id"] = self.tool_call_id
         if self.name:
             data["name"] = self.name
+        if self.attachments:
+            data["attachments"] = [att.to_dict() for att in self.attachments]
         return data
 
     @classmethod
@@ -51,12 +95,14 @@ class Message:
             )
             for tc in data.get("tool_calls") or []
         ]
+        attachments = [Attachment.from_dict(att) for att in data.get("attachments") or []]
         return cls(
             role=data["role"],
             content=data.get("content", ""),
             tool_calls=calls,
             tool_call_id=data.get("tool_call_id"),
             name=data.get("name"),
+            attachments=attachments,
         )
 
 
@@ -202,7 +248,7 @@ class RunResult:
     provider: str
     final_output: str
     steps: int
-    stopped_reason: str  # "completed" | "max_steps" | "loop_detected" | "budget_exceeded" | "waiting_approval" | "cancelled" | "error"
+    stopped_reason: str  # "completed" | "max_steps" | "loop_detected" | "budget_exceeded" | "quota_exceeded" | "waiting_approval" | "cancelled" | "error"
     usage: Usage = field(default_factory=Usage)
     messages: list[Message] = field(default_factory=list)
     trace_path: str | None = None
@@ -211,3 +257,24 @@ class RunResult:
     pending_approval: PendingApproval | None = None
     context: RunContext | None = None
     deliveries: list[Any] = field(default_factory=list)
+
+
+_CURRENT_RUN_CONTEXT: ContextVar[RunContext | None] = ContextVar("agent_harness_run_context", default=None)
+
+
+def get_current_context(default: RunContext | None = None) -> RunContext:
+    """Return the active RunContext for the current thread/coroutine, or a fallback."""
+    ctx = _CURRENT_RUN_CONTEXT.get()
+    if ctx is not None:
+        return ctx
+    return default if default is not None else RunContext()
+
+
+def set_current_context(context: RunContext) -> Token[RunContext | None]:
+    """Bind RunContext into ContextVar for concurrency-safe request isolation."""
+    return _CURRENT_RUN_CONTEXT.set(context)
+
+
+def reset_current_context(token: Token[RunContext | None]) -> None:
+    """Restore previous RunContext binding."""
+    _CURRENT_RUN_CONTEXT.reset(token)

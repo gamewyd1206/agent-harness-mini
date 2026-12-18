@@ -52,9 +52,11 @@ def post_json(
     payload: dict[str, Any],
     headers: dict[str, str],
     timeout_s: float = 60.0,
+    *,
+    raw_body: bytes | None = None,
 ) -> dict[str, Any]:
     """Minimal stdlib HTTP POST returning decoded JSON."""
-    body = json.dumps(payload).encode("utf-8")
+    body = raw_body if raw_body is not None else json.dumps(payload).encode("utf-8")
     req = request.Request(url, data=body, headers=headers, method="POST")
     try:
         with request.urlopen(req, timeout=timeout_s) as resp:

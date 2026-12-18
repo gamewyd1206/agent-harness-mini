@@ -10,12 +10,14 @@ import hmac
 import io
 import json
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable, Protocol, runtime_checkable
 from urllib import error as urllib_error
+import uuid
 
 from ..providers.base import ProviderHTTPError, post_json
-from .types import RunResult
+from .types import RunContext, RunResult, Usage
 
 
 @dataclass
@@ -161,8 +163,16 @@ class FileOutputSink:
         return DeliveryReceipt(sink_name=self.name, ok=True, target=str(target), detail=f"wrote {self.fmt}")
 
 
+def verify_webhook_signature(raw_body: bytes, signature_header: str, secret: str) -> bool:
+    """Verify X-Signature-256 ('sha256=<hex>') against raw HTTP body bytes."""
+    if not signature_header or not secret:
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature_header.strip())
+
+
 class WebhookOutputSink:
-    """Delivers RunResult to HTTP webhooks with idempotency header, optional HMAC-SHA256, and retries."""
+    """Delivers RunResult to HTTP webhooks with idempotency header, exact-byte HMAC-SHA256, and retries."""
 
     def __init__(
         self,
@@ -191,26 +201,34 @@ class WebhookOutputSink:
             return exc.retryable
         return isinstance(exc, (urllib_error.URLError, TimeoutError, ConnectionError))
 
-    def build_headers(self, result: RunResult, payload: dict[str, Any]) -> dict[str, str]:
+    @staticmethod
+    def serialize_canonical(payload: dict[str, Any]) -> bytes:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+    def build_headers(self, result: RunResult, payload: dict[str, Any], *, raw_body: bytes | None = None) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "X-Idempotency-Key": result.run_id,
             **self.headers,
         }
         if self.secret:
-            canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
-            sig = hmac.new(self.secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+            body_bytes = raw_body if raw_body is not None else self.serialize_canonical(payload)
+            sig = hmac.new(self.secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
             headers["X-Signature-256"] = f"sha256={sig}"
         return headers
 
     def deliver(self, result: RunResult) -> DeliveryReceipt:
         payload = self.payload_builder(result) if self.payload_builder else _result_record(result)
-        headers = self.build_headers(result, payload)
+        canonical = self.serialize_canonical(payload)
+        headers = self.build_headers(result, payload, raw_body=canonical)
 
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 2):
             try:
-                self.http_post(self.url, payload, headers, self.timeout_s)
+                if self.http_post is post_json:
+                    self.http_post(self.url, payload, headers, self.timeout_s, raw_body=canonical)
+                else:
+                    self.http_post(self.url, payload, headers, self.timeout_s)
                 return DeliveryReceipt(sink_name=self.name, ok=True, target=self.url, detail="delivered", attempts=attempt)
             except Exception as exc:
                 last_err = exc
@@ -325,14 +343,145 @@ class DeliveryRoute:
         return True
 
 
-class DeliveryPipeline:
-    """Routes a finished RunResult across multiple OutputSinks with failure isolation."""
+@dataclass
+class DeadLetterEntry:
+    """Persisted record of a failed OutputSink delivery for later replay."""
 
-    def __init__(self, routes: list[DeliveryRoute | OutputSink] | None = None) -> None:
+    entry_id: str
+    run_id: str
+    sink_name: str
+    error: str
+    created_at: str
+    result_snapshot: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry_id": self.entry_id,
+            "run_id": self.run_id,
+            "sink_name": self.sink_name,
+            "error": self.error,
+            "created_at": self.created_at,
+            "result_snapshot": self.result_snapshot,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DeadLetterEntry":
+        return cls(
+            entry_id=data["entry_id"],
+            run_id=data["run_id"],
+            sink_name=data["sink_name"],
+            error=data.get("error", ""),
+            created_at=data.get("created_at", ""),
+            result_snapshot=dict(data.get("result_snapshot") or {}),
+        )
+
+    def to_run_result(self) -> RunResult:
+        snap = self.result_snapshot
+        return RunResult(
+            run_id=snap["run_id"],
+            branch=snap.get("branch", "general"),
+            provider=snap.get("provider", "unknown"),
+            final_output=snap.get("final_output", ""),
+            steps=int(snap.get("steps", 0)),
+            stopped_reason=snap.get("stopped_reason", "completed"),
+            usage=Usage(total_tokens=int(snap.get("total_tokens", 0))),
+            cost_usd=float(snap.get("cost_usd", 0.0)),
+            parsed_output=snap.get("parsed_output"),
+            context=RunContext(
+                tenant_id=snap.get("tenant_id", "default"),
+                user_id=snap.get("user_id", "anonymous"),
+                trace_id=snap.get("trace_id", ""),
+            ),
+        )
+
+
+@runtime_checkable
+class DeadLetterStore(Protocol):
+    """Persistence protocol for failed delivery replay (DLQ)."""
+
+    def add(self, entry: DeadLetterEntry) -> None: ...
+
+    def list_entries(self) -> list[DeadLetterEntry]: ...
+
+    def remove(self, entry_id: str) -> None: ...
+
+
+class MemoryDeadLetterStore:
+    """Thread-safe in-memory DeadLetterStore."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: dict[str, DeadLetterEntry] = {}
+
+    def add(self, entry: DeadLetterEntry) -> None:
+        with self._lock:
+            self._items[entry.entry_id] = entry
+
+    def list_entries(self) -> list[DeadLetterEntry]:
+        with self._lock:
+            return list(self._items.values())
+
+    def remove(self, entry_id: str) -> None:
+        with self._lock:
+            self._items.pop(entry_id, None)
+
+
+class FileDeadLetterStore:
+    """Persists failed deliveries as <entry_id>.dlq.json files."""
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def _path_for(self, entry_id: str) -> Path:
+        safe = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in entry_id)
+        return self.directory / f"{safe}.dlq.json"
+
+    def add(self, entry: DeadLetterEntry) -> None:
+        self._path_for(entry.entry_id).write_text(
+            json.dumps(entry.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def list_entries(self) -> list[DeadLetterEntry]:
+        entries: list[DeadLetterEntry] = []
+        for p in sorted(self.directory.glob("*.dlq.json")):
+            entries.append(DeadLetterEntry.from_dict(json.loads(p.read_text(encoding="utf-8"))))
+        return entries
+
+    def remove(self, entry_id: str) -> None:
+        target = self._path_for(entry_id)
+        if target.is_file():
+            target.unlink()
+
+
+class DeliveryPipeline:
+    """Routes a finished RunResult across multiple OutputSinks with failure isolation and optional DLQ."""
+
+    def __init__(
+        self,
+        routes: list[DeliveryRoute | OutputSink] | None = None,
+        *,
+        dead_letter_store: DeadLetterStore | None = None,
+    ) -> None:
         self.routes: list[DeliveryRoute] = [
             item if isinstance(item, DeliveryRoute) else DeliveryRoute(sink=item)
             for item in (routes or [])
         ]
+        self.dead_letter_store = dead_letter_store
+
+    def _record_dlq(self, result: RunResult, receipt: DeliveryReceipt) -> None:
+        if self.dead_letter_store is None:
+            return
+        entry = DeadLetterEntry(
+            entry_id=f"dlq_{uuid.uuid4().hex[:10]}",
+            run_id=result.run_id,
+            sink_name=receipt.sink_name,
+            error=receipt.detail,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            result_snapshot=_result_record(result),
+        )
+        self.dead_letter_store.add(entry)
 
     def deliver(self, result: RunResult) -> list[DeliveryReceipt]:
         receipts: list[DeliveryReceipt] = []
@@ -341,13 +490,35 @@ class DeliveryPipeline:
                 receipts.append(DeliveryReceipt(sink_name=route.sink.name, ok=True, skipped=True, detail="route skipped"))
                 continue
             try:
-                receipts.append(route.sink.deliver(result))
+                receipt = route.sink.deliver(result)
             except Exception as exc:
-                receipts.append(
-                    DeliveryReceipt(
-                        sink_name=route.sink.name,
-                        ok=False,
-                        detail=f"{type(exc).__name__}: {exc}",
-                    )
+                receipt = DeliveryReceipt(
+                    sink_name=route.sink.name,
+                    ok=False,
+                    detail=f"{type(exc).__name__}: {exc}",
                 )
+            if not receipt.ok and not receipt.skipped:
+                self._record_dlq(result, receipt)
+            receipts.append(receipt)
+        return receipts
+
+    def retry_dead_letters(self) -> list[DeliveryReceipt]:
+        """Replay stored dead letters against matching sinks; remove entries that succeed."""
+        if self.dead_letter_store is None:
+            return []
+        receipts: list[DeliveryReceipt] = []
+        sink_map = {route.sink.name: route.sink for route in self.routes}
+        for entry in self.dead_letter_store.list_entries():
+            sink = sink_map.get(entry.sink_name)
+            if sink is None:
+                receipts.append(DeliveryReceipt(sink_name=entry.sink_name, ok=False, detail="sink not found for DLQ replay"))
+                continue
+            res = entry.to_run_result()
+            try:
+                receipt = sink.deliver(res)
+            except Exception as exc:
+                receipt = DeliveryReceipt(sink_name=entry.sink_name, ok=False, detail=f"{type(exc).__name__}: {exc}")
+            if receipt.ok:
+                self.dead_letter_store.remove(entry.entry_id)
+            receipts.append(receipt)
         return receipts

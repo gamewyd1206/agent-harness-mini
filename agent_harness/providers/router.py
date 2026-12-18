@@ -1,10 +1,12 @@
-"""High-availability provider router with circuit breaker and token cost ledger."""
+"""High-availability provider router with circuit breaker, thread-safe streaming failover, and token cost ledger."""
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
+import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 from urllib import error as urllib_error
 
 from ..core.tools import ToolSpec
@@ -62,7 +64,7 @@ class CostLedger:
 
 
 class ProviderRouter(BaseProvider):
-    """Routes calls across ordered primary/fallback providers with a simple circuit breaker."""
+    """Routes calls across ordered primary/fallback providers with thread-safe circuit breaker."""
 
     def __init__(
         self,
@@ -77,52 +79,97 @@ class ProviderRouter(BaseProvider):
         self.failure_threshold = max(1, failure_threshold)
         self.cooldown_s = max(0.0, cooldown_s)
         self.name = f"router({','.join(p.name for p in self.providers)})"
-        self.last_used_provider: str = self.providers[0].name
+        self._lock = threading.Lock()
+        self._last_used_provider: str = self.providers[0].name
+        self._last_provider_var: ContextVar[str | None] = ContextVar(f"router_last_{id(self)}", default=None)
         self.fallback_events: list[dict[str, Any]] = []
         self._failures: dict[int, int] = {i: 0 for i in range(len(self.providers))}
         self._open_until: dict[int, float] = {i: 0.0 for i in range(len(self.providers))}
 
+    @property
+    def last_used_provider(self) -> str:
+        scoped = self._last_provider_var.get()
+        if scoped is not None:
+            return scoped
+        with self._lock:
+            return self._last_used_provider
+
     @staticmethod
     def _should_failover(exc: Exception) -> bool:
         if isinstance(exc, ProviderHTTPError):
-            # Malformed request (400) is a caller/payload issue; auth/rate-limit/5xx can fail over.
             return exc.status_code != 400
         return isinstance(exc, (urllib_error.URLError, TimeoutError, ConnectionError))
 
     def circuit_open(self, index: int) -> bool:
-        return time.monotonic() < self._open_until.get(index, 0.0)
+        with self._lock:
+            return time.monotonic() < self._open_until.get(index, 0.0)
+
+    def _candidate_indices(self) -> list[int]:
+        now = time.monotonic()
+        with self._lock:
+            healthy = [i for i in range(len(self.providers)) if now >= self._open_until.get(i, 0.0)]
+        return healthy if healthy else list(range(len(self.providers)))
+
+    def _record_success(self, idx: int, provider_name: str) -> None:
+        with self._lock:
+            self._failures[idx] = 0
+            self._open_until[idx] = 0.0
+            self._last_used_provider = provider_name
+        self._last_provider_var.set(provider_name)
+
+    def _record_failure(self, idx: int, pos: int, candidates: list[int], exc: Exception) -> None:
+        with self._lock:
+            self._failures[idx] = self._failures.get(idx, 0) + 1
+            if self._failures[idx] >= self.failure_threshold:
+                self._open_until[idx] = time.monotonic() + self.cooldown_s
+            if pos + 1 < len(candidates):
+                next_provider = self.providers[candidates[pos + 1]]
+                self.fallback_events.append(
+                    {
+                        "from": self.providers[idx].name,
+                        "to": next_provider.name,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
 
     def generate(self, messages: list[Message], tools: list[ToolSpec]) -> ModelResponse:
-        now = time.monotonic()
-        healthy_indices = [i for i in range(len(self.providers)) if now >= self._open_until.get(i, 0.0)]
-        # Half-open recovery: if all circuits are open, try all providers in order
-        candidate_indices = healthy_indices if healthy_indices else list(range(len(self.providers)))
-
+        candidates = self._candidate_indices()
         last_err: Exception | None = None
-        for pos, idx in enumerate(candidate_indices):
+        for pos, idx in enumerate(candidates):
             provider = self.providers[idx]
             try:
                 response = provider.generate(messages, tools)
-                self._failures[idx] = 0
-                self._open_until[idx] = 0.0
-                self.last_used_provider = provider.name
+                self._record_success(idx, provider.name)
                 return response
             except Exception as exc:
                 last_err = exc
                 if not self._should_failover(exc):
                     raise
-                self._failures[idx] = self._failures.get(idx, 0) + 1
-                if self._failures[idx] >= self.failure_threshold:
-                    self._open_until[idx] = time.monotonic() + self.cooldown_s
-                if pos + 1 < len(candidate_indices):
-                    next_provider = self.providers[candidate_indices[pos + 1]]
-                    self.fallback_events.append(
-                        {
-                            "from": provider.name,
-                            "to": next_provider.name,
-                            "error": f"{type(exc).__name__}: {exc}",
-                        }
-                    )
+                self._record_failure(idx, pos, candidates, exc)
+        assert last_err is not None
+        raise last_err
 
+    def generate_stream(self, messages: list[Message], tools: list[ToolSpec]) -> Iterator[str | ModelResponse]:
+        candidates = self._candidate_indices()
+        last_err: Exception | None = None
+        for pos, idx in enumerate(candidates):
+            provider = self.providers[idx]
+            emitted_delta = False
+            try:
+                for item in provider.generate_stream(messages, tools):
+                    if isinstance(item, str):
+                        emitted_delta = True
+                        yield item
+                    else:
+                        self._record_success(idx, provider.name)
+                        yield item
+                        return
+                self._record_success(idx, provider.name)
+                return
+            except Exception as exc:
+                last_err = exc
+                if emitted_delta or not self._should_failover(exc):
+                    raise
+                self._record_failure(idx, pos, candidates, exc)
         assert last_err is not None
         raise last_err

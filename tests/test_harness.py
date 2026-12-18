@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 from typing import Annotated, Literal
 import unittest
+from urllib import error as urllib_error, request as urllib_request
 
 from agent_harness import (
     AgentRunner,
     AnthropicProvider,
+    Attachment,
     CallbackOutputSink,
     CancelToken,
     ConfirmDangerousToolHook,
@@ -29,9 +34,11 @@ from agent_harness import (
     EvalSuite,
     Event,
     FileArtifactStore,
+    FileDeadLetterStore,
     FileOutputSink,
     FileSessionStore,
     GeminiProvider,
+    HarnessHTTPServer,
     MemoryArtifactStore,
     MemorySessionStore,
     MemoryTraceSink,
@@ -44,6 +51,8 @@ from agent_harness import (
     PolicyRule,
     ProviderHTTPError,
     ProviderRouter,
+    QuotaManager,
+    QuotaRule,
     RedactionHook,
     RunContext,
     Session,
@@ -66,10 +75,12 @@ from agent_harness import (
     get_branch,
     list_branches,
     load_dotenv,
+    load_runner_from_config,
     make_llm_compactor,
     summarize_messages,
     tool,
     truncate_output,
+    verify_webhook_signature,
     wecom_webhook_sink,
 )
 
@@ -1330,6 +1341,310 @@ class TestV05ProductionDeliveryAndStreaming(unittest.TestCase):
             self.assertEqual(res.final_output, "Async result")
 
         asyncio.run(_run_async())
+
+
+class TestV06EnterpriseProduction(unittest.TestCase):
+    def test_concurrent_multitenant_policy_and_router_isolation(self) -> None:
+        @tool(description="Slow dangerous action.", dangerous=True)
+        def act() -> str:
+            time.sleep(0.05)
+            return "acted"
+
+        class ThreadSafeActionProvider(MockProvider):
+            def __init__(self, name: str) -> None:
+                super().__init__()
+                self.name = name
+
+            def generate(self, messages, tools):
+                if not any(m.role == "tool" for m in messages):
+                    return ModelResponse(tool_calls=[ToolCall(id="1", name="act", arguments={})])
+                return ModelResponse(content=next(m.content for m in reversed(messages) if m.role == "tool"))
+
+        p_a = ThreadSafeActionProvider("mock:a")
+        router = ProviderRouter([p_a])
+        policy = PolicyHook(
+            rules=[
+                PolicyRule(effect="deny", tools=("act",), roles=("viewer",), reason="viewer_denied"),
+                PolicyRule(effect="allow", tools=("act",), roles=("operator",)),
+            ]
+        )
+        runner = AgentRunner(provider=router, tools=ToolRegistry([act]), system_prompt="sys", hooks=[policy], trace_dir=None)
+
+        def _run_for(role: str) -> str:
+            ctx = RunContext(tenant_id=f"t_{role}", roles=(role,))
+            return runner.run("go", context=ctx).final_output
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [(role, pool.submit(_run_for, role)) for role in (["viewer", "operator"] * 6)]
+            for role, fut in futs:
+                out = fut.result()
+                if role == "viewer":
+                    self.assertIn("viewer_denied", out)
+                else:
+                    self.assertEqual(out, "acted")
+
+    def test_real_http_webhook_exact_signature_and_dlq_replay(self) -> None:
+        received: list[tuple[bytes, str]] = []
+        fail_flag = {"fail": True}
+
+        class Receiver(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length)
+                if fail_flag["fail"]:
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b"unavailable")
+                    return
+                received.append((raw, self.headers.get("X-Signature-256", "")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        srv = HTTPServer(("127.0.0.1", 0), Receiver)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dlq = FileDeadLetterStore(tmp)
+                sink = WebhookOutputSink(f"http://127.0.0.1:{port}/hook", secret="topsecret", max_retries=0)
+                pipeline = DeliveryPipeline([sink], dead_letter_store=dlq)
+                runner = AgentRunner(
+                    provider=MockProvider(scripted_responses=[ModelResponse(content="你好世界 /hello")]),
+                    tools=ToolRegistry(),
+                    system_prompt="sys",
+                    output_sinks=pipeline,
+                    trace_dir=None,
+                )
+                res = runner.run("deliver")
+                self.assertFalse(res.deliveries[0].ok)
+                self.assertEqual(len(dlq.list_entries()), 1)
+
+                # Receiver recovers -> replay DLQ succeeds and clears stored entry
+                fail_flag["fail"] = False
+                replayed = pipeline.retry_dead_letters()
+                self.assertEqual(len(replayed), 1)
+                self.assertTrue(replayed[0].ok)
+                self.assertEqual(len(dlq.list_entries()), 0)
+                raw_body, sig_hdr = received[0]
+                self.assertTrue(verify_webhook_signature(raw_body, sig_hdr, "topsecret"))
+                self.assertFalse(verify_webhook_signature(raw_body, sig_hdr, "wrong-secret"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_gemini_header_auth_sse_stream_and_router_stream_failover(self) -> None:
+        observed_urls: list[str] = []
+        observed_headers: list[dict[str, str]] = []
+
+        def fake_gemini_sse(url, payload, headers, timeout_s):
+            observed_urls.append(url)
+            observed_headers.append(headers)
+            yield None, json.dumps({"candidates": [{"content": {"parts": [{"text": "Gem "}]}}]})
+            yield None, json.dumps({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"functionCall": {"name": "ping", "args": {"h": "1"}}, "thoughtSignature": "ts_1"}]},
+                }],
+                "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2, "totalTokenCount": 6},
+            })
+
+        gem = GeminiProvider(model="gemini-2.5-flash", api_key="gem-secret-key", http_stream=fake_gemini_sse)
+        chunks = list(gem.generate_stream([Message(role="user", content="hi")], []))
+        self.assertEqual([c for c in chunks if isinstance(c, str)], ["Gem "])
+        resp = chunks[-1]
+        self.assertEqual(resp.tool_calls[0].metadata["thought_signature"], "ts_1")
+        self.assertNotIn("gem-secret-key", observed_urls[0])
+        self.assertEqual(observed_headers[0]["x-goog-api-key"], "gem-secret-key")
+
+        # Also verify non-streaming Gemini generate() puts key in header, not URL
+        def fake_post(url, payload, headers, timeout_s):
+            self.assertNotIn("gem-secret-key", url)
+            self.assertEqual(headers["x-goog-api-key"], "gem-secret-key")
+            return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+
+        gem_sync = GeminiProvider(model="gemini-2.5-flash", api_key="gem-secret-key", http_post=fake_post)
+        self.assertEqual(gem_sync.generate([Message(role="user", content="hi")], []).content, "ok")
+
+        # Router generate_stream failover before first delta
+        class StreamFailProvider(MockProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.name = "primary:fail"
+
+            def generate_stream(self, messages, tools):
+                raise ProviderHTTPError(503, "https://p1", "down")
+                yield ""  # pragma: no cover
+
+        router = ProviderRouter([StreamFailProvider(), MockProvider(scripted_responses=[ModelResponse(content="Fallback streamed")])])
+        routed_chunks = list(router.generate_stream([Message(role="user", content="hi")], []))
+        self.assertEqual("".join(c for c in routed_chunks if isinstance(c, str)), "Fallback streamed")
+        self.assertEqual(router.last_used_provider, "mock:demo")
+
+    def test_quota_manager_rpm_and_daily_cost(self) -> None:
+        qm = QuotaManager(default_rule=QuotaRule(max_requests_per_minute=2, max_daily_cost_usd=0.10))
+        ledger = CostLedger({"gemini-2.5-flash": ModelPricing(0.15, 0.60)})
+
+        class CostlyMock(MockProvider):
+            def __init__(self) -> None:
+                super().__init__(scripted_responses=[ModelResponse(content="ok", usage=Usage(prompt_tokens=1_000_000, completion_tokens=0, total_tokens=1_000_000))])
+                self.name = "gemini:gemini-2.5-flash"
+
+        runner = AgentRunner(provider=CostlyMock(), tools=ToolRegistry(), system_prompt="sys", quota_manager=qm, cost_ledger=ledger, trace_dir=None)
+        ctx = RunContext(tenant_id="acme")
+        r1 = runner.run("req 1", context=ctx)
+        self.assertEqual(r1.stopped_reason, "completed")
+        # r1 cost was $0.15 >= $0.10 daily limit -> r2 blocked by daily cost quota
+        r2 = runner.run("req 2", context=ctx)
+        self.assertEqual(r2.stopped_reason, "quota_exceeded")
+        self.assertIn("Daily cost quota exceeded", r2.final_output)
+
+        # RPM check on a second tenant
+        qm2 = QuotaManager(default_rule=QuotaRule(max_requests_per_minute=1))
+        runner2 = AgentRunner(provider=MockProvider(scripted_responses=[ModelResponse(content="ok")]), tools=ToolRegistry(), system_prompt="sys", quota_manager=qm2, trace_dir=None)
+        self.assertEqual(runner2.run("1", context=RunContext(tenant_id="beta")).stopped_reason, "completed")
+        rpm_blocked = runner2.run("2", context=RunContext(tenant_id="beta"))
+        self.assertEqual(rpm_blocked.stopped_reason, "quota_exceeded")
+        self.assertIn("Rate limit exceeded", rpm_blocked.final_output)
+
+    def test_http_server_rest_sse_auth_and_resume(self) -> None:
+        @tool(description="Wipe cache.", dangerous=True)
+        def wipe_cache() -> str:
+            return "cache_wiped"
+
+        provider = MockProvider(
+            scripted_responses=[
+                ModelResponse(tool_calls=[ToolCall(id="1", name="wipe_cache", arguments={})]),
+                ModelResponse(content="Approved and wiped."),
+            ]
+        )
+        store = MemorySessionStore()
+        runner = AgentRunner(
+            provider=provider,
+            tools=ToolRegistry([wipe_cache]),
+            system_prompt="sys",
+            hooks=[PolicyHook(require_approval_for_dangerous=True)],
+            session_store=store,
+            trace_dir=None,
+        )
+        server = HarnessHTTPServer(runner, host="127.0.0.1", port=0, api_key="srv-token")
+        host, port = server.start_background()
+        base = f"http://{host}:{port}"
+        try:
+            # 1. /healthz open without auth
+            with urllib_request.urlopen(f"{base}/healthz", timeout=5) as resp:
+                self.assertEqual(json.loads(resp.read().decode("utf-8"))["status"], "ok")
+
+            # 2. /v1/runs without auth -> 401
+            unauth_req = urllib_request.Request(f"{base}/v1/runs", data=b'{"prompt":"hi"}', headers={"Content-Type": "application/json"}, method="POST")
+            with self.assertRaises(urllib_error.HTTPError) as ctx_err:
+                urllib_request.urlopen(unauth_req, timeout=5)
+            self.assertEqual(ctx_err.exception.code, 401)
+
+            # 3. /v1/runs with auth pauses on waiting_approval, then /resume completes
+            auth_headers = {"Content-Type": "application/json", "Authorization": "Bearer srv-token"}
+            run_req = urllib_request.Request(
+                f"{base}/v1/runs",
+                data=json.dumps({"prompt": "wipe it", "session_id": "http-sess-1"}).encode("utf-8"),
+                headers=auth_headers,
+                method="POST",
+            )
+            with urllib_request.urlopen(run_req, timeout=5) as resp:
+                run_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(run_data["stopped_reason"], "waiting_approval")
+
+            res_req = urllib_request.Request(
+                f"{base}/v1/sessions/http-sess-1/resume",
+                data=b'{"approved": true}',
+                headers=auth_headers,
+                method="POST",
+            )
+            with urllib_request.urlopen(res_req, timeout=5) as resp:
+                resumed_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resumed_data["stopped_reason"], "completed")
+            self.assertEqual(resumed_data["final_output"], "Approved and wiped.")
+
+            # 4. /v1/runs/stream SSE endpoint
+            runner.provider = MockProvider(scripted_responses=[ModelResponse(content="Streamed over HTTP")])
+            sse_req = urllib_request.Request(
+                f"{base}/v1/runs/stream",
+                data=b'{"prompt": "stream me"}',
+                headers=auth_headers,
+                method="POST",
+            )
+            with urllib_request.urlopen(sse_req, timeout=5) as resp:
+                sse_body = resp.read().decode("utf-8")
+            self.assertIn("event: text_delta", sse_body)
+            self.assertIn("event: run_end", sse_body)
+            self.assertIn("Streamed over HTTP", sse_body)
+        finally:
+            server.stop()
+
+    def test_multimodal_attachments_and_declarative_json_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "shot.png"
+            img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+            att_file = Attachment.from_file(img_path)
+            self.assertEqual(att_file.media_type, "image/png")
+            att_url = Attachment(media_type="image/jpeg", url="https://example.com/a.jpg")
+            msg = Message(role="user", content="Describe", attachments=[att_file, att_url])
+
+            # Roundtrip Message serialization with attachments
+            restored = Message.from_dict(msg.to_dict())
+            self.assertEqual(len(restored.attachments), 2)
+
+            oai_payload = OpenAICompatProvider(model="gpt-4o", api_key="k").build_payload([msg], [])
+            self.assertIsInstance(oai_payload["messages"][0]["content"], list)
+            self.assertEqual(oai_payload["messages"][0]["content"][1]["type"], "image_url")
+
+            ant_payload = AnthropicProvider(api_key="k").build_payload([msg], [])
+            self.assertEqual(ant_payload["messages"][0]["content"][1]["type"], "image")
+            self.assertEqual(ant_payload["messages"][0]["content"][1]["source"]["type"], "base64")
+
+            gem_payload = GeminiProvider(api_key="k").build_payload([msg], [])
+            self.assertIn("inlineData", gem_payload["contents"][0]["parts"][1])
+            self.assertIn("fileData", gem_payload["contents"][0]["parts"][2])
+
+            # Declarative JSON config loader
+            skill_dir = Path(tmp) / "skills" / "ops"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("---\nname: ops\ndescription: Ops checks\n---\nCheck CPU", encoding="utf-8")
+
+            cfg_path = Path(tmp) / "harness.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "branch": "general",
+                    "workspace": str(Path(tmp) / "ws"),
+                    "provider": ["mock", "mock"],
+                    "max_steps": 5,
+                    "compactor": "summarize",
+                    "skills_dirs": [str(Path(tmp) / "skills")],
+                    "redaction": {"redact_emails": True},
+                    "policy": {"rules": [{"effect": "deny", "tools": ["write_note"], "roles": ["viewer"]}]},
+                    "quota": {"default": {"max_requests_per_minute": 10}},
+                    "storage": {
+                        "session_dir": str(Path(tmp) / "sess"),
+                        "trace_dir": str(Path(tmp) / "traces"),
+                        "artifact_dir": str(Path(tmp) / "arts"),
+                        "dlq_dir": str(Path(tmp) / "dlq"),
+                    },
+                    "output_sinks": [{"type": "file", "path": str(Path(tmp) / "out" / "{run_id}.md"), "format": "markdown"}],
+                }),
+                encoding="utf-8",
+            )
+            runner = load_runner_from_config(cfg_path)
+            self.assertIsInstance(runner.provider, ProviderRouter)
+            self.assertIn("load_skill", runner.tools.names())
+            self.assertIn("read_artifact", runner.tools.names())
+            res = runner.run("hello config")
+            self.assertEqual(res.stopped_reason, "completed")
+            self.assertTrue(Path(res.deliveries[0].target).exists())
 
 
 if __name__ == "__main__":

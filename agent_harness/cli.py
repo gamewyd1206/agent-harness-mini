@@ -7,7 +7,17 @@ from pathlib import Path
 import sys
 
 from .branches import get_branch, list_branches
-from .core import ConsoleLoggerHook, DeliveryPipeline, FileOutputSink, OutputSink, Session, WebhookOutputSink, format_trace_summary
+from .core import (
+    ConsoleLoggerHook,
+    DeliveryPipeline,
+    FileOutputSink,
+    HarnessHTTPServer,
+    OutputSink,
+    Session,
+    WebhookOutputSink,
+    format_trace_summary,
+    load_runner_from_config,
+)
 from .providers import create_provider, load_dotenv
 
 
@@ -33,6 +43,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--webhook", default=None, help="Deliver final RunResult JSON payload to an HTTP webhook URL")
     parser.add_argument("--dry-run", action="store_true", help="Simulate dangerous tools without executing side effects")
     parser.add_argument("--stream", action="store_true", help="Stream model text deltas live to stdout")
+    parser.add_argument("--config", default=None, help="Load enterprise AgentRunner from a JSON config file")
+    parser.add_argument("--serve", default=None, help="Start HTTP microservice on host:port (e.g. 0.0.0.0:8080)")
+    parser.add_argument("--api-key", default=None, help="Optional Bearer/X-API-Key secret for --serve")
     parser.add_argument("--auto-approve", action="store_true", help="Skip interactive confirmation for dangerous tools")
     parser.add_argument("--list-branches", action="store_true", help="List available scenario branches and exit")
     parser.add_argument("--replay", default=None, help="Inspect a saved JSONL trace file and exit")
@@ -49,37 +62,60 @@ def main(argv: list[str] | None = None) -> int:
         print(format_trace_summary(args.replay))
         return 0
 
-    if not args.prompt and not args.interactive:
-        parser.error("Please provide a prompt, use --interactive, or use --list-branches / --replay.")
+    if not args.prompt and not args.interactive and not args.serve:
+        parser.error("Please provide a prompt, use --interactive, --serve, or --list-branches / --replay.")
 
-    branch = get_branch(args.branch)
-    provider = create_provider(args.provider, base_url=args.base_url)
     extra_hooks = [] if args.quiet else [ConsoleLoggerHook()]
+    if args.config:
+        runner = load_runner_from_config(args.config)
+        for h in extra_hooks:
+            runner.hooks.add(h)
+        branch = get_branch(runner.branch_name) if runner.branch_name else get_branch("general")
+        provider = runner.provider
+    else:
+        branch = get_branch(args.branch)
+        provider = create_provider(args.provider, base_url=args.base_url)
+        runner = branch.create_runner(
+            provider=provider,
+            workspace=args.workspace,
+            auto_approve=args.auto_approve,
+            extra_hooks=extra_hooks,
+            trace_dir=args.trace_dir,
+            max_steps=args.max_steps,
+            max_total_tokens=args.max_tokens,
+        )
 
-    session: Session | None = None
-    if args.session:
-        session_path = Path(args.session)
-        session = Session.load(session_path) if session_path.exists() else Session(branch=args.branch, path=session_path)
+    if args.dry_run:
+        runner.dry_run = True
+    if args.stream:
+        runner.stream_tokens = True
 
     sinks: list[OutputSink] = []
     if args.output:
         sinks.append(FileOutputSink(args.output, fmt=args.output_format))
     if args.webhook:
         sinks.append(WebhookOutputSink(args.webhook))
-
-    runner = branch.create_runner(
-        provider=provider,
-        workspace=args.workspace,
-        auto_approve=args.auto_approve,
-        extra_hooks=extra_hooks,
-        trace_dir=args.trace_dir,
-        max_steps=args.max_steps,
-        max_total_tokens=args.max_tokens,
-    )
-    runner.dry_run = args.dry_run
-    runner.stream_tokens = args.stream
     if sinks:
         runner.output_sinks = DeliveryPipeline(sinks)
+
+    if args.serve:
+        if ":" in args.serve:
+            host, port_str = args.serve.rsplit(":", 1)
+            port = int(port_str)
+        else:
+            host, port = "127.0.0.1", int(args.serve)
+        server = HarnessHTTPServer(runner, host=host, port=port, api_key=args.api_key)
+        print(f"Serving agent-harness-mini HTTP API at http://{host}:{port} (branch={runner.branch_name})")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            server.stop()
+        return 0
+
+    session: Session | None = None
+    if args.session:
+        session_path = Path(args.session)
+        session = Session.load(session_path) if session_path.exists() else Session(branch=runner.branch_name, path=session_path)
 
     def _run_turn(prompt_text: str) -> None:
         streamed = False

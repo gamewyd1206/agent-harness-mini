@@ -12,7 +12,9 @@
   - `RunContext`：透传 `tenant_id` / `user_id` / `roles` / `trace_id`，工具自动依赖注入且不暴露给模型 Schema。
   - `PolicyHook` + **可暂停/恢复审批流（Pause/Resume HITL）**：按租户/角色/参数规则执行 `allow / deny / require_approval`，服务侧可返回 `waiting_approval` 并持久挂起，审批后通过 `runner.resume()` 无缝续跑。
   - `RedactionHook`：发模型前与工具返回后自动脱敏 API Key / Bearer Token / 邮箱等敏感信息。
-- **确定性结果交付（`OutputSink` / `DeliveryPipeline`）**：任务结束后自动按模板归档（Markdown / JSON / JSONL / CSV / Text）或推送至 Webhook / 飞书 / 企微 / 钉钉（带 `X-Idempotency-Key`、HMAC-SHA256 签名与重试），并支持按 `completed` / `waiting_approval` / `error` 状态路由。
+- **线程/协程并发安全 + 多模态支持（Concurrency Safe & Multimodal）**：基于 `ContextVar` 实现单 `AgentRunner` 实例下的多租户高并发完全隔离；`Attachment` 支持图片/PDF 跨 OpenAI / Anthropic / Gemini 透传。
+- **确定性结果交付 + 死信队列（`OutputSink` / `DeliveryPipeline` / DLQ）**：任务结束后自动按模板归档（Markdown / JSON / JSONL / CSV / Text）或推送至 Webhook / 飞书 / 企微 / 钉钉（逐字节精准 HMAC-SHA256 签名、`X-Idempotency-Key` 与重试），失败投递自动落入 `DeadLetterStore` 并支持 `retry_dead_letters()` 补发。
+- **租户限流配额 + HTTP 微服务 + 声明式配置（v0.6）**：内置 `QuotaManager`（每分钟 RPM 限流 + 每日 Token/费用上限）、零依赖 `HarnessHTTPServer`（`/healthz`、`/v1/runs`、`/v1/runs/stream` SSE、`/v1/sessions/{id}/resume`）与 `load_runner_from_config()` JSON 一键装配。
 - **可控执行、SSE 流式与异步接入（Runtime Control & Async）**：`run_stream()` / `arun()` / `arun_stream()` 实时输出逐 token `text_delta` 事件流、`CancelToken` 协同取消、`dry_run` 演练与工具调用幂等防重、`max_total_tokens` / `max_cost_usd` 硬预算熔断、只读工具并发执行、`response_schema` 结构化 JSON 校验与自纠错重试。
 - **上下文工程与可插拔存储（Compaction & Storage）**：支持 `summarize_messages` / `make_llm_compactor` 长程对话压缩，超长工具输出自动转存 `ArtifactStore` 并提供 `read_artifact` 按需分页读取；抽象 `SessionStore` / `TraceSink` 协议（内置 Memory 与 File 实现）。
 - **可扩展原语（Subagent + Skills + MCP）**：
@@ -39,7 +41,10 @@ agent_harness/
 │   ├── mcp.py          # 零依赖 stdio JSON-RPC 2.0 MCP 客户端
 │   ├── evals.py        # EvalSuite 回归评测报表与版本对比门禁
 │   ├── runner.py       # run_stream / arun / arun_stream / resume_stream / 幂等 / dry-run / 交付
-│   ├── delivery.py     # OutputSink, File/Webhook/飞书/企微/钉钉, DeliveryPipeline
+│   ├── delivery.py     # OutputSink, File/Webhook/飞书/企微/钉钉, DeliveryPipeline & DLQ
+│   ├── quota.py        # 租户级 RPM 限流与日 Token/费用配额中心
+│   ├── server.py       # 零依赖 HTTP 微服务 (/healthz, /v1/runs, /v1/runs/stream, /resume)
+│   ├── config.py       # 声明式 JSON 配置加载器 (load_runner_from_config)
 │   └── trace.py        # JSONL 轨迹回放与基础评测
 ├── providers/          # OpenAI 兼容层、Anthropic、Gemini、Mock、ProviderRouter & CostLedger
 ├── branches/           # 5 大场景预设：general / coding / design / creative / research
@@ -188,6 +193,7 @@ asyncio.run(run_async())
 ```bash
 python -m agent_harness --list-branches
 python -m agent_harness --branch coding --provider deepseek:deepseek-chat --stream --output "outputs/{run_id}.md" "检查当前目录结构并总结"
+python -m agent_harness --config harness.json --serve 0.0.0.0:8080 --api-key my-secret
 python -m agent_harness --branch coding --provider deepseek:deepseek-chat --dry-run "试运行重构计划"
 python -m agent_harness --branch coding --provider deepseek:deepseek-chat --session traces/dev.session.jsonl --interactive
 python -m agent_harness --replay traces/<run_id>.jsonl

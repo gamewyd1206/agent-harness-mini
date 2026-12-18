@@ -1,25 +1,33 @@
 """Core runtime primitives."""
 
+from .config import load_runner_from_config
 from .context import ContextManager, make_llm_compactor, summarize_messages
 from .delivery import (
     CallbackOutputSink,
+    DeadLetterEntry,
+    DeadLetterStore,
     DeliveryPipeline,
     DeliveryReceipt,
     DeliveryRoute,
+    FileDeadLetterStore,
     FileOutputSink,
+    MemoryDeadLetterStore,
     OutputSink,
     WebhookOutputSink,
     dingtalk_webhook_sink,
     feishu_webhook_sink,
     format_result,
+    verify_webhook_signature,
     wecom_webhook_sink,
 )
 from .evals import CaseResult, EvalDiff, EvalReport, EvalSuite, SuiteCase, compare_reports
 from .hooks import BaseHook, ConfirmDangerousToolHook, ConsoleLoggerHook, HookDecision, HookManager
 from .mcp import StdioMCPClient
 from .policy import PolicyHook, PolicyRule, RedactionHook, redact_text
+from .quota import QuotaManager, QuotaRule
 from .runner import AgentRunner
 from .schema import extract_json, validate_json_schema
+from .server import HarnessHTTPServer
 from .session import Session
 from .skills import Skill, SkillRegistry
 from .storage import (
@@ -37,11 +45,27 @@ from .storage import (
 from .subagent import SubagentConfig, create_subagent_tool
 from .tools import ToolRegistry, ToolSpec, tool, truncate_output
 from .trace import EvalCase, EvalOutcome, TraceRecorder, evaluate_case, format_trace_summary, load_trace
-from .types import CancelToken, Event, Message, ModelResponse, PendingApproval, RunContext, RunResult, ToolCall, ToolResult, Usage
+from .types import (
+    Attachment,
+    CancelToken,
+    Event,
+    Message,
+    ModelResponse,
+    PendingApproval,
+    RunContext,
+    RunResult,
+    ToolCall,
+    ToolResult,
+    Usage,
+    get_current_context,
+    reset_current_context,
+    set_current_context,
+)
 
 __all__ = [
     "AgentRunner",
     "ArtifactStore",
+    "Attachment",
     "BaseHook",
     "CallbackOutputSink",
     "CancelToken",
@@ -49,6 +73,8 @@ __all__ = [
     "ConfirmDangerousToolHook",
     "ConsoleLoggerHook",
     "ContextManager",
+    "DeadLetterEntry",
+    "DeadLetterStore",
     "DeliveryPipeline",
     "DeliveryReceipt",
     "DeliveryRoute",
@@ -59,12 +85,15 @@ __all__ = [
     "EvalSuite",
     "Event",
     "FileArtifactStore",
+    "FileDeadLetterStore",
     "FileOutputSink",
     "FileSessionStore",
     "FileTraceSink",
+    "HarnessHTTPServer",
     "HookDecision",
     "HookManager",
     "MemoryArtifactStore",
+    "MemoryDeadLetterStore",
     "MemorySessionStore",
     "MemoryTraceSink",
     "Message",
@@ -73,6 +102,8 @@ __all__ = [
     "PendingApproval",
     "PolicyHook",
     "PolicyRule",
+    "QuotaManager",
+    "QuotaRule",
     "RedactionHook",
     "RunContext",
     "RunResult",
@@ -100,12 +131,17 @@ __all__ = [
     "feishu_webhook_sink",
     "format_result",
     "format_trace_summary",
+    "get_current_context",
+    "load_runner_from_config",
     "load_trace",
     "make_llm_compactor",
     "redact_text",
+    "reset_current_context",
+    "set_current_context",
     "summarize_messages",
     "tool",
     "truncate_output",
     "validate_json_schema",
+    "verify_webhook_signature",
     "wecom_webhook_sink",
 ]

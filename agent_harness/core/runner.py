@@ -17,11 +17,13 @@ from ..providers.router import CostLedger
 from .context import ContextManager
 from .delivery import DeliveryPipeline, DeliveryRoute, OutputSink
 from .hooks import BaseHook, HookDecision, HookManager
+from .quota import QuotaManager
 from .schema import extract_json, validate_json_schema
 from .session import Session
 from .storage import FileTraceSink, SessionStore, TraceSink
 from .tools import ToolRegistry
 from .types import (
+    Attachment,
     CancelToken,
     Event,
     Message,
@@ -32,6 +34,8 @@ from .types import (
     ToolCall,
     ToolResult,
     Usage,
+    reset_current_context,
+    set_current_context,
 )
 
 
@@ -58,6 +62,7 @@ class AgentRunner:
         session_store: SessionStore | None = None,
         output_sinks: DeliveryPipeline | list[OutputSink | DeliveryRoute] | None = None,
         compactor: Callable[[list[Message]], str] | None = None,
+        quota_manager: QuotaManager | None = None,
         response_schema: dict[str, Any] | None = None,
         max_schema_retries: int = 2,
         dry_run: bool = False,
@@ -83,6 +88,7 @@ class AgentRunner:
             output_sinks if isinstance(output_sinks, DeliveryPipeline) else (DeliveryPipeline(output_sinks) if output_sinks is not None else None)
         )
         self.compactor = compactor
+        self.quota_manager = quota_manager
         self.response_schema = response_schema
         self.max_schema_retries = max_schema_retries
         self.dry_run = dry_run
@@ -400,6 +406,9 @@ class AgentRunner:
             if self.session_store is not None:
                 self.session_store.save(session)
 
+        if self.quota_manager is not None:
+            self.quota_manager.record_usage(run_ctx.tenant_id, total_usage.total_tokens, total_cost_usd)
+
         result = RunResult(
             run_id=run_id, branch=self.branch_name, provider=self.provider.name, final_output=final_output,
             steps=steps_taken, stopped_reason=stopped_reason, usage=total_usage, messages=context.messages(),
@@ -430,6 +439,7 @@ class AgentRunner:
         self,
         *,
         user_prompt: str | None = None,
+        attachments: list[Attachment] | None = None,
         session: Session | None = None,
         context: RunContext | None = None,
         cancel_token: CancelToken | None = None,
@@ -440,41 +450,59 @@ class AgentRunner:
     ) -> Iterator[Event]:
         run_id = f"{self.branch_name}_{uuid.uuid4().hex[:8]}"
         run_ctx = context or RunContext(tenant_id=session.tenant_id if session else "default")
-        self.hooks.bind_context(run_ctx)
+        ctx_token = set_current_context(run_ctx)
+        try:
+            self.hooks.bind_context(run_ctx)
 
-        active_schema = response_schema if response_schema is not None else self.response_schema
-        sys_prompt = (
-            self.system_prompt
-            if not active_schema
-            else f"{self.system_prompt}\n\nFinal response requirement: reply ONLY with valid JSON matching this schema:\n{json.dumps(active_schema, ensure_ascii=False)}"
-        )
-        context_mgr = ContextManager(
-            sys_prompt, max_tokens=self.max_context_tokens, initial_messages=session.history() if session is not None else None, compactor=self.compactor
-        )
-        if user_prompt is not None:
-            context_mgr.add(Message(role="user", content=user_prompt))
-
-        sink, trace_path = self._resolve_trace_sink(run_id)
-        if pending_resume is not None:
-            pending, approved, note = pending_resume
-            assert session is not None
-            yield self._emit_resume_start(sink, run_id, session, run_ctx, pending, approved, note)
-            start_step = pending.step + 1
-        else:
-            yield self._emit(
-                sink, run_id, "run_start", 0,
-                {"run_id": run_id, "branch": self.branch_name, "provider": self.provider.name, "tenant_id": run_ctx.tenant_id, "user_id": run_ctx.user_id, "trace_id": run_ctx.trace_id, "user_prompt": user_prompt or "", "tools": self.tools.names()},
-                run_id=run_id, branch=self.branch_name, provider=self.provider.name, tenant_id=run_ctx.tenant_id, trace_id=run_ctx.trace_id,
+            active_schema = response_schema if response_schema is not None else self.response_schema
+            sys_prompt = (
+                self.system_prompt
+                if not active_schema
+                else f"{self.system_prompt}\n\nFinal response requirement: reply ONLY with valid JSON matching this schema:\n{json.dumps(active_schema, ensure_ascii=False)}"
             )
-            start_step = 1
+            context_mgr = ContextManager(
+                sys_prompt, max_tokens=self.max_context_tokens, initial_messages=session.history() if session is not None else None, compactor=self.compactor
+            )
+            if user_prompt is not None:
+                context_mgr.add(Message(role="user", content=user_prompt, attachments=list(attachments or [])))
 
-        yield from self._execute_loop(
-            run_id=run_id, context=context_mgr, run_ctx=run_ctx, session=session, cancel_token=cancel_token,
-            active_schema=active_schema, sink=sink, trace_path=trace_path,
-            dry_run=self.dry_run if dry_run is None else dry_run,
-            stream_tokens=self.stream_tokens if stream_tokens is None else stream_tokens,
-            start_step=start_step, pending_resume=pending_resume,
-        )
+            sink, trace_path = self._resolve_trace_sink(run_id)
+            if pending_resume is None and self.quota_manager is not None:
+                allowed, quota_reason = self.quota_manager.check_and_acquire(run_ctx.tenant_id)
+                if not allowed:
+                    yield self._emit(sink, run_id, "quota_exceeded", 0, tenant_id=run_ctx.tenant_id, reason=quota_reason)
+                    result = RunResult(
+                        run_id=run_id, branch=self.branch_name, provider=self.provider.name,
+                        final_output=quota_reason, steps=0, stopped_reason="quota_exceeded",
+                        messages=context_mgr.messages(), trace_path=trace_path, context=run_ctx,
+                    )
+                    if self.output_sinks is not None:
+                        result.deliveries = self.output_sinks.deliver(result)
+                    yield self._emit(sink, run_id, "run_end", 0, {"run_id": run_id, "steps": 0, "stopped_reason": "quota_exceeded", "final_output": quota_reason}, run_id=run_id, stopped_reason="quota_exceeded", total_tokens=0, cost_usd=0.0, result=result)
+                    return
+
+            if pending_resume is not None:
+                pending, approved, note = pending_resume
+                assert session is not None
+                yield self._emit_resume_start(sink, run_id, session, run_ctx, pending, approved, note)
+                start_step = pending.step + 1
+            else:
+                yield self._emit(
+                    sink, run_id, "run_start", 0,
+                    {"run_id": run_id, "branch": self.branch_name, "provider": self.provider.name, "tenant_id": run_ctx.tenant_id, "user_id": run_ctx.user_id, "trace_id": run_ctx.trace_id, "user_prompt": user_prompt or "", "tools": self.tools.names()},
+                    run_id=run_id, branch=self.branch_name, provider=self.provider.name, tenant_id=run_ctx.tenant_id, trace_id=run_ctx.trace_id,
+                )
+                start_step = 1
+
+            yield from self._execute_loop(
+                run_id=run_id, context=context_mgr, run_ctx=run_ctx, session=session, cancel_token=cancel_token,
+                active_schema=active_schema, sink=sink, trace_path=trace_path,
+                dry_run=self.dry_run if dry_run is None else dry_run,
+                stream_tokens=self.stream_tokens if stream_tokens is None else stream_tokens,
+                start_step=start_step, pending_resume=pending_resume,
+            )
+        finally:
+            reset_current_context(ctx_token)
 
     @staticmethod
     def _emit_resume_start(

@@ -82,7 +82,23 @@ class AnthropicProvider(BaseProvider):
                     ],
                 )
             else:
-                if serialized and serialized[-1]["role"] == "user":
+                if msg.attachments:
+                    blocks = []
+                    if msg.content:
+                        blocks.append({"type": "text", "text": msg.content})
+                    for att in msg.attachments:
+                        blk_type = "document" if att.media_type == "application/pdf" else "image"
+                        if att.data_base64 is not None:
+                            source: dict[str, Any] = {
+                                "type": "base64",
+                                "media_type": att.media_type,
+                                "data": att.data_base64,
+                            }
+                        else:
+                            source = {"type": "url", "url": att.url or ""}
+                        blocks.append({"type": blk_type, "source": source})
+                    self._append_user_blocks(serialized, blocks)
+                elif serialized and serialized[-1]["role"] == "user":
                     self._append_user_blocks(serialized, [{"type": "text", "text": msg.content}])
                 else:
                     serialized.append({"role": "user", "content": msg.content})

@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from .hooks import BaseHook, HookDecision
 from .tools import ToolSpec
-from .types import Message, RunContext, ToolCall, ToolResult
+from .types import Message, RunContext, ToolCall, ToolResult, get_current_context
 
 
 _DEFAULT_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -87,8 +87,9 @@ class PolicyHook(BaseHook):
         self._context = context
 
     def before_tool(self, step: int, call: ToolCall, spec: ToolSpec | None) -> HookDecision:
+        active_ctx = get_current_context(default=self._context)
         for rule in self.rules:
-            if rule.matches(self._context, call):
+            if rule.matches(active_ctx, call):
                 return HookDecision(
                     allow=(rule.effect == "allow"),
                     action=rule.effect,

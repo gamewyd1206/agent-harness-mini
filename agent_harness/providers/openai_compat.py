@@ -63,6 +63,14 @@ class OpenAICompatProvider(BaseProvider):
                         "content": msg.content,
                     }
                 )
+            elif msg.role == "user" and msg.attachments:
+                parts: list[dict[str, Any]] = []
+                if msg.content:
+                    parts.append({"type": "text", "text": msg.content})
+                for att in msg.attachments:
+                    url = att.url or f"data:{att.media_type};base64,{att.data_base64 or ''}"
+                    parts.append({"type": "image_url", "image_url": {"url": url}})
+                serialized.append({"role": "user", "content": parts})
             else:
                 serialized.append({"role": msg.role, "content": msg.content})
 
