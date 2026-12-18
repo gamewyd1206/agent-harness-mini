@@ -6,16 +6,26 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .tools import ToolSpec
-from .types import Message, ModelResponse, ToolCall, ToolResult
+from .types import Message, ModelResponse, RunContext, ToolCall, ToolResult
 
 
 @dataclass
 class HookDecision:
     allow: bool = True
     reason: str = ""
+    action: str = "allow"  # "allow" | "deny" | "require_approval"
+
+    def __post_init__(self) -> None:
+        if self.action != "allow":
+            self.allow = False
+        elif not self.allow:
+            self.action = "deny"
 
 
 class BaseHook:
+    def bind_context(self, context: RunContext) -> None:
+        pass
+
     def before_llm(self, step: int, messages: list[Message]) -> None:
         pass
 
@@ -35,6 +45,10 @@ class HookManager:
 
     def add(self, hook: BaseHook) -> None:
         self.hooks.append(hook)
+
+    def bind_context(self, context: RunContext) -> None:
+        for hook in self.hooks:
+            hook.bind_context(context)
 
     def run_before_llm(self, step: int, messages: list[Message]) -> None:
         for hook in self.hooks:

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import uuid
 
-from .types import Message
+from .types import Message, PendingApproval
 
 
 @dataclass
@@ -16,7 +16,9 @@ class Session:
 
     session_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     branch: str = "general"
+    tenant_id: str = "default"
     messages: list[Message] = field(default_factory=list)
+    pending_approval: PendingApproval | None = None
     path: Path | None = None
 
     def history(self) -> list[Message]:
@@ -36,12 +38,16 @@ class Session:
         target.parent.mkdir(parents=True, exist_ok=True)
         self.path = target
 
-        lines = [
-            json.dumps(
-                {"type": "meta", "session_id": self.session_id, "branch": self.branch},
-                ensure_ascii=False,
-            )
-        ]
+        meta: dict[str, object] = {
+            "type": "meta",
+            "session_id": self.session_id,
+            "branch": self.branch,
+            "tenant_id": self.tenant_id,
+        }
+        if self.pending_approval is not None:
+            meta["pending_approval"] = self.pending_approval.to_dict()
+
+        lines = [json.dumps(meta, ensure_ascii=False)]
         for msg in self.history():
             lines.append(
                 json.dumps(
@@ -57,6 +63,8 @@ class Session:
         target = Path(path)
         session_id = target.stem or uuid.uuid4().hex[:12]
         branch = "general"
+        tenant_id = "default"
+        pending_approval: PendingApproval | None = None
         messages: list[Message] = []
 
         with target.open("r", encoding="utf-8") as fh:
@@ -68,7 +76,17 @@ class Session:
                 if entry.get("type") == "meta":
                     session_id = entry.get("session_id") or session_id
                     branch = entry.get("branch") or branch
+                    tenant_id = entry.get("tenant_id") or tenant_id
+                    if isinstance(entry.get("pending_approval"), dict):
+                        pending_approval = PendingApproval.from_dict(entry["pending_approval"])
                 elif entry.get("type") == "message" and isinstance(entry.get("message"), dict):
                     messages.append(Message.from_dict(entry["message"]))
 
-        return cls(session_id=session_id, branch=branch, messages=messages, path=target)
+        return cls(
+            session_id=session_id,
+            branch=branch,
+            tenant_id=tenant_id,
+            messages=messages,
+            pending_approval=pending_approval,
+            path=target,
+        )

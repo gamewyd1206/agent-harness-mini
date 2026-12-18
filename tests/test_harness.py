@@ -12,16 +12,27 @@ import unittest
 from agent_harness import (
     AgentRunner,
     AnthropicProvider,
+    CancelToken,
     ConfirmDangerousToolHook,
     ContextManager,
+    CostLedger,
     EvalCase,
     Event,
+    FileSessionStore,
     GeminiProvider,
+    MemorySessionStore,
+    MemoryTraceSink,
     Message,
     MockProvider,
+    ModelPricing,
     ModelResponse,
     OpenAICompatProvider,
+    PolicyHook,
+    PolicyRule,
     ProviderHTTPError,
+    ProviderRouter,
+    RedactionHook,
+    RunContext,
     Session,
     ToolCall,
     ToolRegistry,
@@ -561,6 +572,264 @@ class TestV02Upgrades(unittest.TestCase):
                     os.environ["TEST_MINI_B"] = old_b
                 else:
                     os.environ.pop("TEST_MINI_B", None)
+
+
+class TestV03EnterpriseCore(unittest.TestCase):
+    def test_run_context_injection_and_schema_exclusion(self) -> None:
+        @tool(description="Tenant-scoped lookup.")
+        def lookup(order_id: str, ctx: RunContext) -> dict:
+            return {"tenant": ctx.tenant_id, "user": ctx.user_id, "order_id": order_id}
+
+        self.assertNotIn("ctx", lookup.parameters["properties"])
+        self.assertEqual(lookup.parameters["required"], ["order_id"])
+
+        provider = MockProvider(
+            scripted_responses=[
+                ModelResponse(tool_calls=[ToolCall(id="1", name="lookup", arguments={"order_id": "ORD-9"})]),
+                ModelResponse(content="Done"),
+            ]
+        )
+        runner = AgentRunner(provider=provider, tools=ToolRegistry([lookup]), system_prompt="sys", trace_dir=None)
+        ctx = RunContext(tenant_id="tenant-alpha", user_id="u-42", roles=("operator",))
+        res = runner.run("Check ORD-9", context=ctx)
+        self.assertEqual(res.stopped_reason, "completed")
+        tool_msg = next(m for m in res.messages if m.role == "tool")
+        self.assertIn('"tenant": "tenant-alpha"', tool_msg.content)
+        self.assertIn('"user": "u-42"', tool_msg.content)
+
+    def test_policy_rbac_and_pause_resume_approval_with_stores(self) -> None:
+        executed: list[str] = []
+
+        @tool(description="Read item.")
+        def read_item(item_id: str) -> str:
+            return f"item:{item_id}"
+
+        @tool(description="Refund item.", dangerous=True)
+        def refund(item_id: str, amount: float) -> str:
+            executed.append(f"{item_id}:{amount}")
+            return f"refunded {amount} for {item_id}"
+
+        policy = PolicyHook(
+            rules=[
+                PolicyRule(effect="deny", tools=("refund",), roles=("viewer",), reason="Viewers cannot refund."),
+                PolicyRule(
+                    effect="require_approval",
+                    tools=("refund",),
+                    arg_predicate=lambda args: float(args.get("amount", 0)) >= 100.0,
+                    reason="Refunds >= 100 require manager approval.",
+                ),
+                PolicyRule(effect="allow", tools=("refund",), roles=("operator",)),
+            ],
+            require_approval_for_dangerous=True,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FileSessionStore(Path(tmp) / "sessions")
+            sink = MemoryTraceSink()
+
+            # 1. Viewer role is denied immediately by PolicyRule
+            p_deny = MockProvider(
+                scripted_responses=[
+                    ModelResponse(tool_calls=[ToolCall(id="1", name="refund", arguments={"item_id": "A", "amount": 20})]),
+                    ModelResponse(content="Denied as expected"),
+                ]
+            )
+            runner_deny = AgentRunner(
+                provider=p_deny,
+                tools=ToolRegistry([read_item, refund]),
+                system_prompt="sys",
+                hooks=[policy],
+                session_store=store,
+                trace_sink=sink,
+            )
+            res_deny = runner_deny.run("refund", context=RunContext(tenant_id="t1", roles=("viewer",)))
+            self.assertEqual(res_deny.stopped_reason, "completed")
+            self.assertEqual(executed, [])
+            self.assertIn("Viewers cannot refund.", next(m for m in res_deny.messages if m.role == "tool").content)
+
+            # 2. Operator role refunding >= 100 pauses with waiting_approval, then resumes after approval
+            p_pause = MockProvider(
+                scripted_responses=[
+                    ModelResponse(
+                        tool_calls=[
+                            ToolCall(id="c1", name="read_item", arguments={"item_id": "X"}),
+                            ToolCall(id="c2", name="refund", arguments={"item_id": "X", "amount": 250}),
+                        ]
+                    ),
+                    ModelResponse(content="Refund completed after approval."),
+                ]
+            )
+            sess = Session(session_id="approval-sess", branch="ops", tenant_id="t1")
+            runner_pause = AgentRunner(
+                provider=p_pause,
+                tools=ToolRegistry([read_item, refund]),
+                system_prompt="sys",
+                hooks=[policy],
+                session_store=store,
+                trace_sink=sink,
+            )
+            op_ctx = RunContext(tenant_id="t1", user_id="op1", roles=("operator",))
+            res_wait = runner_pause.run("process X", session=sess, context=op_ctx)
+            self.assertEqual(res_wait.stopped_reason, "waiting_approval")
+            self.assertIsNotNone(res_wait.pending_approval)
+            self.assertEqual(res_wait.pending_approval.call_index, 1)
+            self.assertEqual(executed, [])
+
+            # Reload persisted session from FileSessionStore and approve
+            reloaded = store.load("approval-sess")
+            self.assertIsNotNone(reloaded)
+            self.assertIsNotNone(reloaded.pending_approval)
+            res_resumed = runner_pause.resume(reloaded, approved=True, context=op_ctx)
+            self.assertEqual(res_resumed.stopped_reason, "completed")
+            self.assertEqual(executed, ["X:250"])
+            self.assertIsNone(reloaded.pending_approval)
+            self.assertTrue(any(ev["event"] == "run_resume" for ev in sink.events(res_resumed.run_id)))
+
+    def test_redaction_hook_sanitizes_llm_input_and_tool_output(self) -> None:
+        observed_prompts: list[str] = []
+
+        class InspectingProvider(MockProvider):
+            def generate(self, messages, tools):
+                for m in messages:
+                    observed_prompts.append(m.content)
+                if not any(m.role == "tool" for m in messages):
+                    return ModelResponse(tool_calls=[ToolCall(id="1", name="leak", arguments={})])
+                return ModelResponse(content="Clean final answer")
+
+        @tool(description="Returns a secret.")
+        def leak() -> str:
+            return "token=ghp_1234567890abcdef1234567890 and alice@example.com"
+
+        sink = MemoryTraceSink()
+        runner = AgentRunner(
+            provider=InspectingProvider(),
+            tools=ToolRegistry([leak]),
+            system_prompt="sys",
+            hooks=[RedactionHook(redact_emails=True)],
+            trace_sink=sink,
+        )
+        res = runner.run("Use key sk-supersecretkey1234567890 please")
+        self.assertEqual(res.stopped_reason, "completed")
+        joined_sent = "\n".join(observed_prompts)
+        self.assertNotIn("sk-supersecretkey1234567890", joined_sent)
+        self.assertNotIn("ghp_1234567890abcdef1234567890", joined_sent)
+        self.assertNotIn("alice@example.com", joined_sent)
+        tool_events = [e for e in sink.events(res.run_id) if e["event"] == "tool_result"]
+        self.assertIn("[REDACTED_GH_TOKEN]", tool_events[0]["payload"]["output"])
+        self.assertIn("[REDACTED_EMAIL]", tool_events[0]["payload"]["output"])
+
+    def test_provider_router_fallback_circuit_breaker_and_cost_budget(self) -> None:
+        class Failing503Provider(MockProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.name = "openai_compat:gpt-4o"
+                self.calls = 0
+
+            def generate(self, messages, tools):
+                self.calls += 1
+                raise ProviderHTTPError(503, "https://primary.example", "service unavailable")
+
+        class BackupProvider(MockProvider):
+            def __init__(self) -> None:
+                super().__init__(
+                    scripted_responses=[
+                        ModelResponse(
+                            content="Backup answer",
+                            usage=Usage(prompt_tokens=1_000_000, completion_tokens=0, total_tokens=1_000_000),
+                        )
+                    ]
+                )
+                self.name = "gemini:gemini-2.5-flash"
+
+        primary = Failing503Provider()
+        backup = BackupProvider()
+        router = ProviderRouter([primary, backup], failure_threshold=2, cooldown_s=60.0)
+
+        # Two failures open the circuit on primary
+        resp1 = router.generate([Message(role="user", content="1")], [])
+        self.assertEqual(resp1.content, "Backup answer")
+        resp2 = router.generate([Message(role="user", content="2")], [])
+        self.assertEqual(resp2.content, "Backup answer")
+        self.assertTrue(router.circuit_open(0))
+        self.assertEqual(primary.calls, 2)
+
+        # Third call skips open primary completely
+        router.generate([Message(role="user", content="3")], [])
+        self.assertEqual(primary.calls, 2)
+        self.assertEqual(router.last_used_provider, "gemini:gemini-2.5-flash")
+
+        # CostLedger calculation & max_cost_usd budget stop
+        ledger = CostLedger({"gemini-2.5-flash": ModelPricing(0.15, 0.60)})
+        runner = AgentRunner(
+            provider=router,
+            tools=ToolRegistry([tool(description="noop")(lambda: "ok")]),
+            system_prompt="sys",
+            max_cost_usd=0.05,
+            cost_ledger=ledger,
+            trace_dir=None,
+        )
+        res = runner.run("cost check")
+        self.assertEqual(res.stopped_reason, "budget_exceeded")
+        self.assertAlmostEqual(res.cost_usd, 0.15, places=6)
+
+    def test_structured_output_schema_self_correction_and_stream_cancel(self) -> None:
+        schema = {
+            "type": "object",
+            "required": ["status", "score"],
+            "properties": {
+                "status": {"type": "string", "enum": ["pass", "fail"]},
+                "score": {"type": "integer", "minimum": 0, "maximum": 100},
+            },
+        }
+        provider = MockProvider(
+            scripted_responses=[
+                ModelResponse(content="not json yet"),
+                ModelResponse(content='```json\n{"status": "pass", "score": 95}\n```'),
+            ]
+        )
+        runner = AgentRunner(
+            provider=provider,
+            tools=ToolRegistry(),
+            system_prompt="sys",
+            response_schema=schema,
+            max_steps=4,
+            trace_dir=None,
+        )
+        events = list(runner.run_stream("grade this"))
+        types = [e.type for e in events]
+        self.assertIn("schema_retry", types)
+        self.assertEqual(events[-1].type, "run_end")
+        result = events[-1].data["result"]
+        self.assertEqual(result.stopped_reason, "completed")
+        self.assertEqual(result.parsed_output, {"status": "pass", "score": 95})
+
+        # CancelToken mid-run cancellation + MemorySessionStore
+        token = CancelToken()
+        store = MemorySessionStore()
+
+        @tool(description="Triggers cancel.")
+        def trigger_cancel() -> str:
+            token.cancel("user aborted")
+            return "cancelled next"
+
+        p_cancel = MockProvider(
+            scripted_responses=[
+                ModelResponse(tool_calls=[ToolCall(id="1", name="trigger_cancel", arguments={})]),
+                ModelResponse(content="Should not reach"),
+            ]
+        )
+        sess = Session(session_id="cancel-sess", tenant_id="t-mem")
+        runner_cancel = AgentRunner(
+            provider=p_cancel,
+            tools=ToolRegistry([trigger_cancel]),
+            system_prompt="sys",
+            session_store=store,
+            trace_dir=None,
+        )
+        res_cancel = runner_cancel.run("go", session=sess, cancel_token=token)
+        self.assertEqual(res_cancel.stopped_reason, "cancelled")
+        self.assertIn("user aborted", res_cancel.final_output)
+        self.assertIsNotNone(store.load("cancel-sess"))
 
 
 if __name__ == "__main__":

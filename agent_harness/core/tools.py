@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Annotated, Any, Callable, Literal, get_args, get_origin, get_type_hints
 
-from .types import ToolCall, ToolResult
+from .types import RunContext, ToolCall, ToolResult
 
 
 _PYTHON_TYPE_TO_JSON: dict[Any, str] = {
@@ -81,18 +81,54 @@ def truncate_output(text: str, max_chars: int) -> str:
     return text[:head_len] + marker + (text[-tail_len:] if tail_len > 0 else "")
 
 
-def _validate_arguments(func: Callable[..., Any], args: dict[str, Any]) -> str | None:
+def _is_run_context_annotation(annotation: Any) -> bool:
+    if annotation is RunContext:
+        return True
+    if isinstance(annotation, str):
+        cleaned = annotation.replace(" ", "")
+        return cleaned in {"RunContext", "RunContext|None", "Optional[RunContext]"}
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return bool(args) and _is_run_context_annotation(args[0])
+    if origin is not None:
+        non_none = [a for a in get_args(annotation) if a is not type(None)]
+        return len(non_none) == 1 and _is_run_context_annotation(non_none[0])
+    return False
+
+
+def _context_param_name(func: Callable[..., Any]) -> str | None:
     sig = inspect.signature(func)
+    try:
+        hints = get_type_hints(func, include_extras=True)
+    except Exception:
+        hints = {}
+    for param_name, param in sig.parameters.items():
+        ann = hints.get(param_name, param.annotation)
+        if _is_run_context_annotation(ann):
+            return param_name
+    return None
+
+
+def _validate_arguments(
+    func: Callable[..., Any],
+    args: dict[str, Any],
+    *,
+    skip_params: set[str] | None = None,
+) -> str | None:
+    sig = inspect.signature(func)
+    skipped = skip_params or set()
     accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     if not accepts_kwargs:
-        unexpected = [k for k in args if k not in sig.parameters]
+        unexpected = [k for k in args if k not in sig.parameters or k in skipped]
         if unexpected:
             return f"unexpected argument(s): {', '.join(unexpected)}"
 
     missing = [
         name
         for name, param in sig.parameters.items()
-        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        if name not in skipped
+        and param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
         and param.default is inspect._empty
         and name not in args
     ]
@@ -108,10 +144,13 @@ def build_tool_schema(func: Callable[..., Any]) -> dict[str, Any]:
     except Exception:
         hints = {}
 
+    ctx_param = _context_param_name(func)
     properties: dict[str, Any] = {}
     required: list[str] = []
 
     for param_name, param in sig.parameters.items():
+        if param_name == ctx_param:
+            continue
         ann = hints.get(param_name, param.annotation)
         prop = _annotation_to_schema(ann)
         if param.default is not inspect._empty and param.default is not None:
@@ -212,7 +251,7 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self._tools.keys())
 
-    def execute(self, call: ToolCall) -> ToolResult:
+    def execute(self, call: ToolCall, *, context: RunContext | None = None) -> ToolResult:
         start = time.perf_counter()
         spec = self._tools.get(call.name)
         if spec is None:
@@ -234,7 +273,9 @@ class ToolRegistry:
             )
 
         args = call.arguments
-        validation_err = _validate_arguments(spec.func, args)
+        ctx_param = _context_param_name(spec.func)
+        skip_params = {ctx_param} if ctx_param else None
+        validation_err = _validate_arguments(spec.func, args, skip_params=skip_params)
         if validation_err is not None:
             return ToolResult(
                 tool_call_id=call.id,
@@ -244,12 +285,16 @@ class ToolRegistry:
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
 
+        call_kwargs = dict(args)
+        if ctx_param is not None:
+            call_kwargs[ctx_param] = context or RunContext()
+
         result_box: list[Any] = []
         error_box: list[BaseException] = []
 
         def _worker() -> None:
             try:
-                result_box.append(spec.func(**args))
+                result_box.append(spec.func(**call_kwargs))
             except BaseException as exc:  # noqa: BLE001
                 error_box.append(exc)
 
