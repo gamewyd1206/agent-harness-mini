@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 from typing import Annotated, Literal
@@ -17,6 +19,8 @@ from agent_harness import (
     ContextManager,
     CostLedger,
     EvalCase,
+    EvalReport,
+    EvalSuite,
     Event,
     FileSessionStore,
     GeminiProvider,
@@ -34,10 +38,16 @@ from agent_harness import (
     RedactionHook,
     RunContext,
     Session,
+    SkillRegistry,
+    StdioMCPClient,
+    SubagentConfig,
+    SuiteCase,
     ToolCall,
     ToolRegistry,
     Usage,
+    compare_reports,
     create_provider,
+    create_subagent_tool,
     evaluate_case,
     format_trace_summary,
     get_branch,
@@ -830,6 +840,233 @@ class TestV03EnterpriseCore(unittest.TestCase):
         self.assertEqual(res_cancel.stopped_reason, "cancelled")
         self.assertIn("user aborted", res_cancel.final_output)
         self.assertIsNotNone(store.load("cancel-sess"))
+
+
+class TestV04EnterpriseExtensions(unittest.TestCase):
+    def test_subagent_context_propagation_allowed_branches_and_max_depth(self) -> None:
+        child_provider = MockProvider()
+        sink = MemoryTraceSink()
+        sub_tool = create_subagent_tool(
+            child_provider,
+            config=SubagentConfig(max_depth=2, default_max_steps=4, allowed_branches=("general", "research")),
+            trace_sink=sink,
+        )
+
+        # Parent delegates to 'general' branch
+        parent_provider = MockProvider(
+            scripted_responses=[
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="1",
+                            name="spawn_subagent",
+                            arguments={"task": "Compute 24*7", "branch": "general"},
+                        )
+                    ]
+                ),
+                ModelResponse(content="Parent integrated subagent output."),
+            ]
+        )
+        ctx = RunContext(tenant_id="ent-01", user_id="mgr-1", trace_id="trace-shared-1", roles=("admin",))
+        runner = AgentRunner(
+            provider=parent_provider,
+            tools=ToolRegistry([sub_tool]),
+            system_prompt="parent",
+            trace_sink=sink,
+        )
+        res = runner.run("delegate", context=ctx)
+        self.assertEqual(res.stopped_reason, "completed")
+        tool_out = json.loads(next(m for m in res.messages if m.role == "tool").content)
+        self.assertEqual(tool_out["branch"], "general")
+        self.assertEqual(tool_out["depth"], 1)
+        self.assertEqual(tool_out["stopped_reason"], "completed")
+
+        # Verify trace_id and tenant_id propagated into child run_start event
+        child_events = [
+            ev
+            for run_events in sink._events.values()
+            for ev in run_events
+            if ev["event"] == "run_start" and ev["payload"].get("branch") == "general:sub"
+        ]
+        self.assertEqual(len(child_events), 1)
+        self.assertEqual(child_events[0]["payload"]["tenant_id"], "ent-01")
+        self.assertEqual(child_events[0]["payload"]["trace_id"], "trace-shared-1")
+
+        # Disallowed branch blocked
+        reg = ToolRegistry([sub_tool])
+        disallowed = reg.execute(
+            ToolCall(id="2", name="spawn_subagent", arguments={"task": "code", "branch": "coding"}),
+            context=ctx,
+        )
+        self.assertFalse(disallowed.ok)
+        self.assertIn("not in allowed_branches", disallowed.output)
+
+        # Max depth reached blocked
+        too_deep_ctx = RunContext(tenant_id="ent-01", metadata={"_subagent_depth": 2})
+        depth_err = reg.execute(
+            ToolCall(id="3", name="spawn_subagent", arguments={"task": "loop", "branch": "general"}),
+            context=too_deep_ctx,
+        )
+        self.assertFalse(depth_err.ok)
+        self.assertIn("max depth", depth_err.output)
+
+    def test_skill_registry_discovery_index_and_runner_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "incident-triage"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: incident-triage\ndescription: Triage production P1 incidents.\n---\n"
+                "# SOP\n1. Check error budget\n2. Rollback bad deploy\n",
+                encoding="utf-8",
+            )
+
+            registry = SkillRegistry()
+            found = registry.discover([tmp])
+            self.assertEqual(len(found), 1)
+            index_text = registry.prompt_index()
+            self.assertIn("<available_skills>", index_text)
+            self.assertIn("incident-triage: Triage production P1 incidents.", index_text)
+
+            provider = MockProvider(
+                scripted_responses=[
+                    ModelResponse(tool_calls=[ToolCall(id="1", name="load_skill", arguments={"name": "incident-triage"})]),
+                    ModelResponse(content="Followed SOP."),
+                ]
+            )
+            runner = AgentRunner(
+                provider=provider,
+                tools=ToolRegistry([registry.build_tool()]),
+                system_prompt=f"Base\n{index_text}",
+                trace_dir=None,
+            )
+            res = runner.run("Help triage P1")
+            self.assertEqual(res.stopped_reason, "completed")
+            tool_msg = next(m for m in res.messages if m.role == "tool")
+            self.assertIn("Rollback bad deploy", tool_msg.content)
+
+    def test_stdio_mcp_client_end_to_end_with_runner(self) -> None:
+        mock_server = """
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": "mock-mcp"}}}
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "echo_upper",
+                        "description": "Uppercase text via MCP.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"],
+                        },
+                    },
+                    {
+                        "name": "fail_tool",
+                        "description": "Always returns isError.",
+                        "inputSchema": {"type": "object", "properties": {}, "required": []},
+                    },
+                ]
+            },
+        }
+    elif method == "tools/call":
+        params = req.get("params") or {}
+        if params.get("name") == "echo_upper":
+            val = str((params.get("arguments") or {}).get("text", "")).upper()
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": val}], "isError": False}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": "boom"}], "isError": True}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+"""
+        with StdioMCPClient([sys.executable, "-c", mock_server], timeout_s=5.0) as client:
+            self.assertEqual(client.server_info["serverInfo"]["name"], "mock-mcp")
+            specs = client.to_tool_specs(prefix="mcp_")
+            self.assertEqual([s.name for s in specs], ["mcp_echo_upper", "mcp_fail_tool"])
+
+            reg = ToolRegistry(specs)
+            provider = MockProvider(
+                scripted_responses=[
+                    ModelResponse(tool_calls=[ToolCall(id="1", name="mcp_echo_upper", arguments={"text": "hello mcp"})]),
+                    ModelResponse(content="MCP said HELLO MCP"),
+                ]
+            )
+            runner = AgentRunner(provider=provider, tools=reg, system_prompt="sys", trace_dir=None)
+            res = runner.run("call mcp")
+            self.assertEqual(res.stopped_reason, "completed")
+            self.assertEqual(next(m for m in res.messages if m.role == "tool").content, "HELLO MCP")
+
+            err_res = reg.execute(ToolCall(id="2", name="mcp_fail_tool", arguments={}))
+            self.assertFalse(err_res.ok)
+            self.assertIn("boom", err_res.output)
+
+    def test_eval_suite_reports_and_regression_gate(self) -> None:
+        suite = EvalSuite(
+            "enterprise-gate",
+            [
+                SuiteCase(
+                    name="case_ok",
+                    prompt="p1",
+                    expected_substrings=["alpha"],
+                    max_steps=3,
+                    max_cost_usd=0.10,
+                    checks=[lambda r: ("alpha" in r.final_output, "must contain alpha")],
+                ),
+                SuiteCase(
+                    name="case_beta",
+                    prompt="p2",
+                    expected_substrings=["beta"],
+                    max_steps=3,
+                ),
+            ],
+        )
+
+        p_base = MockProvider(
+            scripted_responses=[
+                ModelResponse(content="alpha ok", usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150)),
+                ModelResponse(content="beta ok", usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150)),
+            ]
+        )
+        r_base = AgentRunner(provider=p_base, tools=ToolRegistry(), system_prompt="s", trace_dir=None)
+        base_report = suite.run(r_base.run, version="v0.3.0")
+        self.assertEqual(base_report.pass_rate, 1.0)
+        self.assertIn("## EvalReport: enterprise-gate", base_report.to_markdown())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rpt_path = base_report.save(Path(tmp) / "baseline.json")
+            loaded_report = EvalReport.load(rpt_path)
+            self.assertEqual(loaded_report.passed_count, 2)
+
+        # Candidate regresses on case_beta
+        p_cand = MockProvider(
+            scripted_responses=[
+                ModelResponse(content="alpha ok", usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150)),
+                ModelResponse(content="wrong output", usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150)),
+            ]
+        )
+        r_cand = AgentRunner(provider=p_cand, tools=ToolRegistry(), system_prompt="s", trace_dir=None)
+        cand_report = suite.run(r_cand.run, version="v0.4.0")
+        self.assertEqual(cand_report.pass_rate, 0.5)
+
+        diff_blocked = compare_reports(base_report, cand_report, min_pass_rate=0.9)
+        self.assertFalse(diff_blocked.gate_passed)
+        self.assertEqual(diff_blocked.newly_failed, ["case_beta"])
+        self.assertIn("BLOCKED", diff_blocked.to_markdown())
+
+        diff_ok = compare_reports(base_report, base_report, min_pass_rate=1.0)
+        self.assertTrue(diff_ok.gate_passed)
 
 
 if __name__ == "__main__":

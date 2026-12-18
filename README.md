@@ -13,7 +13,11 @@
   - `PolicyHook` + **可暂停/恢复审批流（Pause/Resume HITL）**：按租户/角色/参数规则执行 `allow / deny / require_approval`，服务侧可返回 `waiting_approval` 并持久挂起，审批后通过 `runner.resume()` 无缝续跑。
   - `RedactionHook`：发模型前与工具返回后自动脱敏 API Key / Bearer Token / 邮箱等敏感信息。
 - **可控执行与契约输出（Runtime Control）**：`run_stream()` 实时事件流、`CancelToken` 协同取消、`max_total_tokens` / `max_cost_usd` 硬预算熔断、只读工具并发执行、`response_schema` 结构化 JSON 校验与自纠错重试。
-- **可插拔持久化与场景分支（Pluggable Storage & Branches）**：抽象 `SessionStore` 与 `TraceSink` 协议（内置 Memory 与 JSONL File 实现，易于扩展至 Postgres/Redis/OTel），并自带 `general` / `coding` / `design` / `creative` / `research` 5 个即插即用场景预设。
+- **可扩展原语（Subagent + Skills + MCP）**：
+  - `create_subagent_tool`：深度与预算受控的子智能体委派（独立上下文、透传租户与 `trace_id`）。
+  - `SkillRegistry`：零依赖发现 `SKILL.md` 并生成轻量索引 + `load_skill` 按需加载 SOP。
+  - `StdioMCPClient`：纯标准库跨平台 JSON-RPC 2.0 stdio MCP 客户端，直接把外部 MCP 工具转为 `ToolSpec`。
+- **可插拔存储与回归门禁（Storage & EvalSuite）**：抽象 `SessionStore` / `TraceSink` 协议（内置 Memory 与 JSONL File 实现），内置 `EvalSuite` 与 `compare_reports()` 输出通过率/Token/费用 Diff 并拦截回归；自带 `general` / `coding` / `design` / `creative` / `research` 5 个即插即用场景预设。
 
 ## 架构一览
 
@@ -28,8 +32,12 @@ agent_harness/
 │   ├── schema.py       # 零依赖 JSON 提取与 Schema 校验
 │   ├── session.py      # 多轮与挂起审批快照 (JSONL)
 │   ├── storage.py      # SessionStore / TraceSink 协议 + Memory/File 实现
+│   ├── subagent.py     # 深度/预算受控的 Subagent 委派工具
+│   ├── skills.py       # SKILL.md 发现与按需加载工具
+│   ├── mcp.py          # 零依赖 stdio JSON-RPC 2.0 MCP 客户端
+│   ├── evals.py        # EvalSuite 回归评测报表与版本对比门禁
 │   ├── runner.py       # run_stream / resume_stream / 并发只读工具 / 预算与循环熔断
-│   └── trace.py        # JSONL 轨迹回放与评测
+│   └── trace.py        # JSONL 轨迹回放与基础评测
 ├── providers/          # OpenAI 兼容层、Anthropic、Gemini、Mock、ProviderRouter & CostLedger
 ├── branches/           # 5 大场景预设：general / coding / design / creative / research
 └── cli.py              # CLI 入口（支持 .env 自动加载、--session、--interactive、--replay）
@@ -106,7 +114,38 @@ if res.stopped_reason == "waiting_approval":
 print(res.final_output, res.cost_usd)
 ```
 
-### 3. 命令行使用
+### 3. 扩展原语与回归门禁（Subagent + Skills + MCP + EvalSuite）
+
+```python
+import sys
+from agent_harness import (
+    EvalSuite,
+    SkillRegistry,
+    StdioMCPClient,
+    SubagentConfig,
+    SuiteCase,
+    compare_reports,
+    create_subagent_tool,
+)
+
+# 1) Subagent 委派 + Skills 按需加载
+skills = SkillRegistry()
+skills.discover(["./skills"])
+subagent_tool = create_subagent_tool(provider, config=SubagentConfig(max_depth=2, allowed_branches=("research", "coding")))
+skill_tool = skills.build_tool()
+
+# 2) 零依赖 stdio MCP 接入
+with StdioMCPClient([sys.executable, "my_mcp_server.py"]) as mcp:
+    mcp_tools = mcp.to_tool_specs(prefix="mcp_")
+
+# 3) EvalSuite 回归门禁
+suite = EvalSuite("core-smoke", [SuiteCase(name="basic", prompt="hi", expected_substrings=["ok"])])
+report = suite.run(runner.run, version="v0.4.0")
+diff = compare_reports(baseline_report, report, min_pass_rate=0.95)
+assert diff.gate_passed, diff.to_markdown()
+```
+
+### 4. 命令行使用
 
 在项目根目录创建 `.env`（参考 `.env.example`，CLI 会自动加载）：
 
