@@ -186,13 +186,52 @@ async def run_async():
 asyncio.run(run_async())
 ```
 
-### 5. 命令行使用
+### 5. 长时间无人值守目标模式（Goal Mode, v1.1.0）
+
+通过 `GoalRunner` 支持客观验收闭环、断点检查点（`FileGoalStore`）、防空转/预算/超时护栏、HITL 暂停恢复、周期进度推送与后台 HTTP API：
+
+```python
+from agent_harness import (
+    AgentRunner,
+    FileGoalStore,
+    GoalRunner,
+    GoalSpec,
+    command_verifier,
+    create_provider,
+    feishu_webhook_sink,
+    get_branch,
+)
+
+branch = get_branch("coding")
+runner = branch.create_runner(provider=create_provider("deepseek:deepseek-chat"), workspace=".")
+goal_runner = GoalRunner(
+    runner,
+    goal_store=FileGoalStore("goals"),
+    verifier=command_verifier("python -m unittest discover -s tests"),
+    progress_sinks=[feishu_webhook_sink("https://open.feishu.cn/open-apis/bot/v2/hook/xxx")],
+)
+state = goal_runner.run(
+    GoalSpec(
+        objective="修复所有失败测试并完善边界用例",
+        max_cycles=15,
+        max_wall_seconds=4 * 3600,
+        max_cost_usd=2.0,
+        max_stall_cycles=3,
+        progress_every=2,
+    )
+)
+# 中断或批准挂起后可按 goal_id 断点续跑：goal_runner.resume(state.goal_id, approved=True)
+```
+
+### 6. 命令行使用
 
 在项目根目录创建 `.env`（参考 `.env.example`，CLI 会自动加载）：
 
 ```bash
 python -m agent_harness --list-branches
 python -m agent_harness --branch coding --provider deepseek:deepseek-chat --stream --output "outputs/{run_id}.md" "检查当前目录结构并总结"
+python -m agent_harness --branch coding --provider deepseek:deepseek-chat --goal --max-cycles 15 --max-cost 2.0 --verify-cmd "python -m unittest discover -s tests" "持续修复直到全部单测通过"
+python -m agent_harness --resume-goal <goal_id> --goal-store goals --auto-approve
 python -m agent_harness --config harness.json --serve 0.0.0.0:8080 --api-key my-secret
 python -m agent_harness --branch coding --provider deepseek:deepseek-chat --dry-run "试运行重构计划"
 python -m agent_harness --branch coding --provider deepseek:deepseek-chat --session traces/dev.session.jsonl --interactive

@@ -10,11 +10,16 @@ from .branches import get_branch, list_branches
 from .core import (
     ConsoleLoggerHook,
     DeliveryPipeline,
+    FileGoalStore,
     FileOutputSink,
+    FileSessionStore,
+    GoalRunner,
+    GoalSpec,
     HarnessHTTPServer,
     OutputSink,
     Session,
     WebhookOutputSink,
+    command_verifier,
     format_trace_summary,
     load_runner_from_config,
 )
@@ -50,6 +55,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--list-branches", action="store_true", help="List available scenario branches and exit")
     parser.add_argument("--replay", default=None, help="Inspect a saved JSONL trace file and exit")
     parser.add_argument("--quiet", action="store_true", help="Disable step-by-step console logging")
+    parser.add_argument("--goal", action="store_true", help="Run prompt in unattended Goal Mode until verified or bounded")
+    parser.add_argument("--resume-goal", default=None, help="Resume an existing goal_id from --goal-store")
+    parser.add_argument("--goal-store", default="goals", help="Directory for GoalState and Goal session checkpoints")
+    parser.add_argument("--max-cycles", type=int, default=10, help="Max autonomous cycles in --goal mode")
+    parser.add_argument("--max-wall-seconds", type=float, default=None, help="Max wall-clock seconds in --goal mode")
+    parser.add_argument("--max-cost", type=float, default=None, help="Cumulative USD cost budget in --goal mode")
+    parser.add_argument("--verify-cmd", default=None, help="Shell command that must exit 0 to verify --goal completion")
+    parser.add_argument("--progress-every", type=int, default=1, help="Push progress sinks every N cycles in --goal mode")
 
     args = parser.parse_args(argv)
 
@@ -62,8 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         print(format_trace_summary(args.replay))
         return 0
 
-    if not args.prompt and not args.interactive and not args.serve:
-        parser.error("Please provide a prompt, use --interactive, --serve, or --list-branches / --replay.")
+    if not args.prompt and not args.interactive and not args.serve and not args.resume_goal:
+        parser.error("Please provide a prompt, use --interactive, --serve, --resume-goal, or --list-branches / --replay.")
 
     extra_hooks = [] if args.quiet else [ConsoleLoggerHook()]
     if args.config:
@@ -111,6 +124,55 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             server.stop()
         return 0
+
+    if args.goal or args.resume_goal:
+        goal_store = FileGoalStore(args.goal_store)
+        goal_sessions = runner.session_store or FileSessionStore(Path(args.goal_store) / "sessions")
+        progress_pipeline = DeliveryPipeline(sinks) if sinks else runner.output_sinks
+        verifier = command_verifier(args.verify_cmd, cwd=args.workspace) if args.verify_cmd else None
+        if sinks:
+            runner.output_sinks = None
+
+        def _on_cycle(st, _res) -> None:
+            if not args.quiet:
+                print(
+                    f"[goal={st.goal_id} cycle={st.cycles_completed} status={st.status} "
+                    f"tokens={st.total_tokens} cost=${st.total_cost_usd:.6f}] {st.last_verifier_detail}"
+                )
+
+        goal_runner = GoalRunner(
+            runner,
+            goal_store=goal_store,
+            session_store=goal_sessions,
+            verifier=verifier,
+            progress_sinks=progress_pipeline,
+            on_cycle=_on_cycle,
+        )
+        if args.resume_goal:
+            state = goal_runner.resume(
+                args.resume_goal,
+                approved=True if args.auto_approve else None,
+                extra_cycles=args.max_cycles,
+            )
+        else:
+            if not args.prompt:
+                parser.error("--goal requires a prompt objective.")
+            state = goal_runner.run(
+                GoalSpec(
+                    objective=args.prompt,
+                    max_cycles=args.max_cycles,
+                    max_wall_seconds=args.max_wall_seconds,
+                    max_cost_usd=args.max_cost,
+                    progress_every=args.progress_every,
+                )
+            )
+        print("\n=== Goal Final Output ===")
+        print(state.last_output)
+        print(
+            f"\n[goal_id={state.goal_id} | status={state.status} | cycles={state.cycles_completed} "
+            f"| steps={state.total_steps} | tokens={state.total_tokens} | cost=${state.total_cost_usd:.6f}]"
+        )
+        return 0 if state.status == "achieved" else 1
 
     session: Session | None = None
     if args.session:

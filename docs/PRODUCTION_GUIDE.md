@@ -34,7 +34,17 @@ ok = verify_webhook_signature(raw_request_body_bytes, headers["X-Signature-256"]
 - Scrape `GET /metrics` with Prometheus (`agent_harness_runs_total`, `agent_harness_runs_by_reason`, `agent_harness_tokens_total`, `agent_harness_cost_usd_total`, `agent_harness_errors_total`, `agent_harness_dlq_pending`).
 - Inspect tenant rate-limit & daily usage via `GET /v1/quotas/{tenant_id}`.
 
-## 5. Docker Quick Deploy
+## 5. Unattended Autonomous Goal Mode (`GoalRunner`, v1.1.0)
+
+- Use `GoalRunner` with `FileGoalStore` and deterministic verifiers (`command_verifier`, `file_exists_verifier`, or custom `GoalVerifier`) so long-running jobs only stop when verification passes or guardrails (`max_cycles`, `max_wall_seconds`, `max_cost_usd`, `max_total_tokens`, `max_stall_cycles`, `waiting_approval`, `CancelToken`) trigger.
+- HTTP Service Background Goal API (all `/v1/*` endpoints require API key auth & enforce tenant isolation):
+  - `POST /v1/goals` -> starts an unattended goal in a background thread and returns `202 Accepted` with `GoalState`.
+  - `GET /v1/goals` / `GET /v1/goals/{goal_id}` -> inspect tenant goals, cycle history, token/cost accumulation, and status.
+  - `POST /v1/goals/{goal_id}/cancel` -> cooperatively cancels a running goal immediately.
+  - `POST /v1/goals/{goal_id}/resume` -> resumes an interrupted, paused (`waiting_approval`), or timed-out goal from its persisted checkpoint.
+  - Prometheus exposes `agent_harness_goals_active` gauge on `GET /metrics`.
+
+## 6. Docker Quick Deploy
 
 ```bash
 docker build -t agent-harness-mini:1.0.0 .

@@ -190,6 +190,9 @@ class CancelToken:
         self._reason = reason
         self._event.set()
 
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._event.wait(timeout=timeout)
+
     @property
     def cancelled(self) -> bool:
         return self._event.is_set()

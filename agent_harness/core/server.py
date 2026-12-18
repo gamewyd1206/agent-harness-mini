@@ -10,8 +10,10 @@ import threading
 from typing import Any
 from urllib import parse as urllib_parse
 
+from .goal import GoalRunner, GoalSpec, GoalState, GoalStore, MemoryGoalStore
 from .runner import AgentRunner
 from .session import Session
+from .storage import MemorySessionStore
 from .types import Attachment, CancelToken, Event, RunContext, RunResult
 
 
@@ -77,6 +79,7 @@ class HarnessHTTPServer:
         max_body_bytes: int = 2 * 1024 * 1024,
         max_concurrent_runs: int = 32,
         request_timeout_s: float = 60.0,
+        goal_store: GoalStore | None = None,
     ) -> None:
         self.runner = runner
         self.host = host
@@ -85,6 +88,10 @@ class HarnessHTTPServer:
         self.max_body_bytes = max(1, int(max_body_bytes))
         self.max_concurrent_runs = max(1, int(max_concurrent_runs))
         self.request_timeout_s = max(1.0, float(request_timeout_s))
+        self.goal_store: GoalStore = goal_store or MemoryGoalStore()
+        self._goal_session_store = runner.session_store or MemorySessionStore()
+        self._goals_lock = threading.Lock()
+        self._active_goals: dict[str, tuple[threading.Thread, CancelToken]] = {}
         self._concurrency_sem = threading.BoundedSemaphore(self.max_concurrent_runs)
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -118,6 +125,8 @@ class HarnessHTTPServer:
         dlq_pending = 0
         if self.runner.output_sinks is not None and self.runner.output_sinks.dead_letter_store is not None:
             dlq_pending = len(self.runner.output_sinks.dead_letter_store.list_entries())
+        with self._goals_lock:
+            active_goals = len(self._active_goals)
         with self._metrics_lock:
             lines = [
                 "# TYPE agent_harness_runs_total counter",
@@ -139,6 +148,8 @@ class HarnessHTTPServer:
                     f"agent_harness_rejected_concurrency_total {self._rejected_concurrency_total}",
                     "# TYPE agent_harness_dlq_pending gauge",
                     f"agent_harness_dlq_pending {dlq_pending}",
+                    "# TYPE agent_harness_goals_active gauge",
+                    f"agent_harness_goals_active {active_goals}",
                 ]
             )
         return "\n".join(lines) + "\n"
@@ -228,8 +239,19 @@ class HarnessHTTPServer:
                 candidate = bearer or x_key.strip()
                 return bool(candidate) and hmac.compare_digest(candidate, parent.api_key)
 
+            def _tenant_for_get(self) -> str:
+                header_tenant = (self.headers.get("X-Tenant-ID") or "").strip()
+                if header_tenant:
+                    return header_tenant
+                qs = urllib_parse.urlsplit(self.path).query
+                params = urllib_parse.parse_qs(qs)
+                if "tenant_id" in params and params["tenant_id"]:
+                    return params["tenant_id"][0]
+                return "default"
+
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
+                req_id = self._request_id()
                 if path == "/healthz":
                     from .. import __version__
 
@@ -246,7 +268,29 @@ class HarnessHTTPServer:
 
                 if path.startswith("/v1/"):
                     if not self._authorized():
-                        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if path == "/v1/goals":
+                        states = parent.goal_store.list_states(tenant_id=self._tenant_for_get())
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"goals": [s.to_dict() for s in states]},
+                            extra_headers=self._reply_headers(req_id),
+                        )
+                        return
+                    if path.startswith("/v1/goals/"):
+                        goal_id = urllib_parse.unquote(path[len("/v1/goals/") :]).strip("/")
+                        if not goal_id or "/" in goal_id:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "valid goal_id is required"}, extra_headers=self._reply_headers(req_id))
+                            return
+                        state = parent.goal_store.load(goal_id)
+                        if state is None:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"goal '{goal_id}' not found"}, extra_headers=self._reply_headers(req_id))
+                            return
+                        if state.tenant_id != self._tenant_for_get():
+                            self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: goal belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                            return
+                        self._send_json(HTTPStatus.OK, state.to_dict(), extra_headers=self._reply_headers(req_id))
                         return
                     if path.startswith("/v1/quotas/"):
                         tenant_id = urllib_parse.unquote(path[len("/v1/quotas/") :]).strip("/")
@@ -289,6 +333,12 @@ class HarnessHTTPServer:
                     self._handle_dlq_retry(req_id)
                 elif path in {"/v1/runs", "/v1/runs/stream"}:
                     self._handle_runs(path, body, req_id)
+                elif path == "/v1/goals":
+                    self._handle_goal_start(body, req_id)
+                elif path.startswith("/v1/goals/") and path.endswith("/cancel"):
+                    self._handle_goal_cancel(path, body, req_id)
+                elif path.startswith("/v1/goals/") and path.endswith("/resume"):
+                    self._handle_goal_resume(path, body, req_id)
                 elif path.startswith("/v1/sessions/") and path.endswith("/resume"):
                     self._handle_resume(path, body, req_id)
                 else:
@@ -498,6 +548,139 @@ class HarnessHTTPServer:
                 resp_req_id = req_id or (res.context.trace_id if res.context else "")
                 self._send_json(HTTPStatus.OK, _result_to_dict(res), extra_headers=self._reply_headers(resp_req_id))
 
+            def _launch_goal_worker(
+                self,
+                goal_id: str,
+                ctx: RunContext | None,
+                *,
+                approved: bool | None = None,
+                note: str = "",
+                extra_cycles: int = 0,
+                dry_run: bool | None = None,
+            ) -> bool:
+                token = CancelToken()
+                goal_runner = GoalRunner(
+                    parent.runner,
+                    goal_store=parent.goal_store,
+                    session_store=parent._goal_session_store,
+                    progress_sinks=parent.runner.output_sinks,
+                )
+
+                def _run() -> None:
+                    try:
+                        goal_runner.resume(
+                            goal_id,
+                            approved=approved,
+                            approver_note=note,
+                            extra_cycles=extra_cycles,
+                            context=ctx,
+                            cancel_token=token,
+                            dry_run=dry_run,
+                        )
+                    except Exception:
+                        parent._record_error_metric()
+                        cur = parent.goal_store.load(goal_id)
+                        if cur is not None and cur.status == "running":
+                            cur.status = "error"
+                            parent.goal_store.save(cur)
+                    finally:
+                        with parent._goals_lock:
+                            parent._active_goals.pop(goal_id, None)
+
+                worker = threading.Thread(target=_run, daemon=True)
+                with parent._goals_lock:
+                    if goal_id in parent._active_goals:
+                        return False
+                    parent._active_goals[goal_id] = (worker, token)
+                worker.start()
+                return True
+
+            def _handle_goal_start(self, body: dict[str, Any], req_id: str) -> None:
+                objective = body.get("objective")
+                if not isinstance(objective, str) or not objective.strip():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "field 'objective' is required"}, extra_headers=self._reply_headers(req_id))
+                    return
+                ctx = self._build_context(body, req_id)
+                effective_tenant = ctx.tenant_id if ctx else "default"
+                spec = GoalSpec.from_dict(body)
+                existing = parent.goal_store.load(spec.goal_id)
+                if existing is not None and existing.tenant_id != effective_tenant:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: goal belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                    return
+                state = GoalState(
+                    goal_id=spec.goal_id,
+                    objective=spec.objective,
+                    session_id=spec.resolved_session_id(),
+                    tenant_id=effective_tenant,
+                    user_id=ctx.user_id if ctx else "anonymous",
+                    status="running",
+                    spec=spec,
+                )
+                parent.goal_store.save(state)
+                dry_run = body.get("dry_run") if isinstance(body.get("dry_run"), bool) else None
+                if not self._launch_goal_worker(spec.goal_id, ctx, dry_run=dry_run):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": f"goal '{spec.goal_id}' is already running"}, extra_headers=self._reply_headers(req_id))
+                    return
+                resp_req_id = req_id or (ctx.trace_id if ctx else "")
+                self._send_json(HTTPStatus.ACCEPTED, state.to_dict(), extra_headers=self._reply_headers(resp_req_id))
+
+            def _handle_goal_cancel(self, path: str, body: dict[str, Any], req_id: str) -> None:
+                parts = path.strip("/").split("/")
+                if len(parts) != 4:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "invalid goal cancel path"}, extra_headers=self._reply_headers(req_id))
+                    return
+                goal_id = urllib_parse.unquote(parts[2])
+                state = parent.goal_store.load(goal_id)
+                if state is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"goal '{goal_id}' not found"}, extra_headers=self._reply_headers(req_id))
+                    return
+                ctx = self._build_context(body, req_id)
+                effective_tenant = ctx.tenant_id if ctx else "default"
+                if state.tenant_id != effective_tenant:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: goal belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                    return
+                with parent._goals_lock:
+                    active = parent._active_goals.get(goal_id)
+                if active is not None:
+                    active[1].cancel(str(body.get("reason") or "cancelled via HTTP API"))
+                elif state.status == "running":
+                    state.status = "cancelled"
+                    parent.goal_store.save(state)
+                self._send_json(HTTPStatus.OK, {"goal_id": goal_id, "cancelled": True}, extra_headers=self._reply_headers(req_id))
+
+            def _handle_goal_resume(self, path: str, body: dict[str, Any], req_id: str) -> None:
+                parts = path.strip("/").split("/")
+                if len(parts) != 4:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "invalid goal resume path"}, extra_headers=self._reply_headers(req_id))
+                    return
+                goal_id = urllib_parse.unquote(parts[2])
+                state = parent.goal_store.load(goal_id)
+                if state is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"goal '{goal_id}' not found"}, extra_headers=self._reply_headers(req_id))
+                    return
+                ctx = self._build_context(body, req_id)
+                effective_tenant = ctx.tenant_id if ctx else "default"
+                if state.tenant_id != effective_tenant:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: goal belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                    return
+                approved = body.get("approved") if isinstance(body.get("approved"), bool) else None
+                if state.status == "waiting_approval" and approved is None:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": f"goal '{goal_id}' is waiting_approval; 'approved' boolean is required"},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+                note = str(body.get("note", ""))
+                extra_cycles = int(body.get("extra_cycles", 0))
+                state.status = "running"
+                parent.goal_store.save(state)
+                if not self._launch_goal_worker(goal_id, ctx, approved=approved, note=note, extra_cycles=extra_cycles):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": f"goal '{goal_id}' is already running"}, extra_headers=self._reply_headers(req_id))
+                    return
+                resp_req_id = req_id or (ctx.trace_id if ctx else "")
+                self._send_json(HTTPStatus.ACCEPTED, state.to_dict(), extra_headers=self._reply_headers(resp_req_id))
+
         return Handler
 
     def start_background(self) -> tuple[str, int]:
@@ -516,6 +699,12 @@ class HarnessHTTPServer:
         self._server.serve_forever()
 
     def stop(self) -> None:
+        with self._goals_lock:
+            active = list(self._active_goals.values())
+        for _thread, token in active:
+            token.cancel("server shutting down")
+        for thread, _token in active:
+            thread.join(timeout=2.0)
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
