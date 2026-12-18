@@ -1,0 +1,67 @@
+"""agent-harness-mini: A small, transparent, multi-provider, multi-branch Python agent harness."""
+
+from .branches import BRANCHES, BranchPreset, get_branch, list_branches
+from .core import (
+    AgentRunner,
+    BaseHook,
+    ConfirmDangerousToolHook,
+    ConsoleLoggerHook,
+    ContextManager,
+    EvalCase,
+    EvalOutcome,
+    Message,
+    ModelResponse,
+    RunResult,
+    ToolCall,
+    ToolRegistry,
+    ToolResult,
+    ToolSpec,
+    TraceRecorder,
+    Usage,
+    evaluate_case,
+    format_trace_summary,
+    tool,
+)
+from .providers import (
+    AnthropicProvider,
+    BaseProvider,
+    GeminiProvider,
+    MockProvider,
+    OpenAICompatProvider,
+    create_provider,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "AgentRunner",
+    "AnthropicProvider",
+    "BRANCHES",
+    "BaseHook",
+    "BaseProvider",
+    "BranchPreset",
+    "ConfirmDangerousToolHook",
+    "ConsoleLoggerHook",
+    "ContextManager",
+    "EvalCase",
+    "EvalOutcome",
+    "GeminiProvider",
+    "Message",
+    "MockProvider",
+    "ModelResponse",
+    "OpenAICompatProvider",
+    "RunResult",
+    "ToolCall",
+    "ToolRegistry",
+    "ToolResult",
+    "ToolSpec",
+    "TraceRecorder",
+    "Usage",
+    "__version__",
+    "create_provider",
+    "evaluate_case",
+    "format_trace_summary",
+    "get_branch",
+    "list_branches",
+    "tool",
+]
