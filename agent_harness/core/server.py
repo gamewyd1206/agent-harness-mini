@@ -10,6 +10,8 @@ import threading
 from typing import Any
 from urllib import parse as urllib_parse
 
+from .a2a import A2AServerAdapter
+from .a2ui import A2UIUserAction, render_goal_surface, render_result_surface
 from .goal import GoalRunner, GoalSpec, GoalState, GoalStore, MemoryGoalStore
 from .runner import AgentRunner
 from .session import Session
@@ -80,6 +82,7 @@ class HarnessHTTPServer:
         max_concurrent_runs: int = 32,
         request_timeout_s: float = 60.0,
         goal_store: GoalStore | None = None,
+        a2a_adapter: A2AServerAdapter | None = None,
     ) -> None:
         self.runner = runner
         self.host = host
@@ -90,6 +93,11 @@ class HarnessHTTPServer:
         self.request_timeout_s = max(1.0, float(request_timeout_s))
         self.goal_store: GoalStore = goal_store or MemoryGoalStore()
         self._goal_session_store = runner.session_store or MemorySessionStore()
+        self.a2a_adapter: A2AServerAdapter = a2a_adapter or A2AServerAdapter(
+            runner,
+            session_store=self._goal_session_store,
+            base_url=f"http://{host}:{port}",
+        )
         self._goals_lock = threading.Lock()
         self._active_goals: dict[str, tuple[threading.Thread, CancelToken]] = {}
         self._concurrency_sem = threading.BoundedSemaphore(self.max_concurrent_runs)
@@ -252,6 +260,13 @@ class HarnessHTTPServer:
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
                 req_id = self._request_id()
+                if path in {"/.well-known/agent-card.json", "/.well-known/agent.json"}:
+                    host_hdr = (self.headers.get("Host") or "").strip()
+                    base_url = f"http://{host_hdr}" if host_hdr else None
+                    card = parent.a2a_adapter.agent_card(base_url=base_url)
+                    self._send_json(HTTPStatus.OK, card.to_dict(), extra_headers=self._reply_headers(req_id))
+                    return
+
                 if path == "/healthz":
                     from .. import __version__
 
@@ -290,6 +305,14 @@ class HarnessHTTPServer:
                         if state.tenant_id != self._tenant_for_get():
                             self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: goal belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
                             return
+                        qs_params = urllib_parse.parse_qs(urllib_parse.urlsplit(self.path).query)
+                        if (qs_params.get("format") or [""])[0].lower() == "a2ui":
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {"goal": state.to_dict(), "messages": render_goal_surface(state)},
+                                extra_headers=self._reply_headers(req_id),
+                            )
+                            return
                         self._send_json(HTTPStatus.OK, state.to_dict(), extra_headers=self._reply_headers(req_id))
                         return
                     if path.startswith("/v1/quotas/"):
@@ -308,7 +331,7 @@ class HarnessHTTPServer:
             def do_POST(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
                 req_id = self._request_id()
-                if path.startswith("/v1/") and not self._authorized():
+                if (path.startswith("/v1/") or path in {"/a2a", "/a2a/v1"}) and not self._authorized():
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, extra_headers=self._reply_headers(req_id))
                     return
 
@@ -329,7 +352,11 @@ class HarnessHTTPServer:
                     )
                     return
 
-                if path == "/v1/dlq/retry":
+                if path in {"/a2a", "/a2a/v1"}:
+                    self._handle_a2a(body, req_id)
+                elif path == "/v1/a2ui/action":
+                    self._handle_a2ui_action(body, req_id)
+                elif path == "/v1/dlq/retry":
                     self._handle_dlq_retry(req_id)
                 elif path in {"/v1/runs", "/v1/runs/stream"}:
                     self._handle_runs(path, body, req_id)
@@ -624,6 +651,151 @@ class HarnessHTTPServer:
                 resp_req_id = req_id or (ctx.trace_id if ctx else "")
                 self._send_json(HTTPStatus.ACCEPTED, state.to_dict(), extra_headers=self._reply_headers(resp_req_id))
 
+            def _extract_a2a_context(self, body: dict[str, Any], req_id: str) -> RunContext:
+                meta_ctx = ((body.get("params") or {}).get("metadata") or {}).get("context")
+                if isinstance(meta_ctx, dict):
+                    data = dict(meta_ctx)
+                    if req_id and not data.get("trace_id"):
+                        data["trace_id"] = req_id
+                    return RunContext.from_dict(data)
+                tenant = (self.headers.get("X-Tenant-ID") or "").strip() or "default"
+                user = (self.headers.get("X-User-ID") or "").strip() or "anonymous"
+                return RunContext(tenant_id=tenant, user_id=user, trace_id=req_id) if req_id else RunContext(tenant_id=tenant, user_id=user)
+
+            def _handle_a2a(self, body: dict[str, Any], req_id: str) -> None:
+                ctx = self._extract_a2a_context(body, req_id)
+                method = str(body.get("method") or "")
+                if method in {"message/stream", "SendStreamingMessage"}:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    if req_id:
+                        self.send_header("X-Request-ID", req_id)
+                    self.end_headers()
+                    try:
+                        for frame_obj in parent.a2a_adapter.stream_jsonrpc(body, context=ctx):
+                            frame = f"data: {json.dumps(frame_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                            try:
+                                self.wfile.write(frame)
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                break
+                    except Exception as exc:
+                        parent._record_error_metric()
+                        err_obj = {"jsonrpc": "2.0", "id": body.get("id"), "error": {"code": -32603, "message": str(exc)}}
+                        try:
+                            self.wfile.write(f"data: {json.dumps(err_obj)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+                    self.close_connection = True
+                    return
+
+                rpc_resp = parent.a2a_adapter.handle_jsonrpc(body, context=ctx)
+                self._send_json(HTTPStatus.OK, rpc_resp, extra_headers=self._reply_headers(req_id))
+
+            def _handle_a2ui_action(self, body: dict[str, Any], req_id: str) -> None:
+                try:
+                    action = A2UIUserAction.from_dict(body)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_headers=self._reply_headers(req_id))
+                    return
+                ctx = self._build_context(body, req_id)
+                if ctx is None:
+                    header_tenant = (self.headers.get("X-Tenant-ID") or "").strip()
+                    if header_tenant:
+                        ctx = RunContext(tenant_id=header_tenant, trace_id=req_id) if req_id else RunContext(tenant_id=header_tenant)
+                effective_tenant = ctx.tenant_id if ctx else "default"
+
+                if action.name in {"approve", "reject"}:
+                    session_id = str(action.context.get("session_id") or "")
+                    if not session_id:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "action context requires 'session_id'"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    store = parent.runner.session_store or parent._goal_session_store
+                    session = store.load(session_id)
+                    if session is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"session '{session_id}' not found"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if session.tenant_id != effective_tenant:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: session belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if session.pending_approval is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"session '{session_id}' has no pending approval"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if not self._acquire_slot(req_id):
+                        return
+                    try:
+                        res = parent.runner.resume(
+                            session,
+                            approved=(action.name == "approve"),
+                            approver_note=str(action.context.get("note") or f"a2ui:{action.name}"),
+                            context=ctx,
+                        )
+                        if parent.runner.session_store is None:
+                            store.save(session)
+                    except Exception as exc:
+                        parent._record_error_metric()
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    finally:
+                        parent._concurrency_sem.release()
+                    parent._record_result_metrics(res)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"messages": render_result_surface(res, session_id=session.session_id), "result": _result_to_dict(res)},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+
+                if action.name == "cancel_goal":
+                    goal_id = str(action.context.get("goal_id") or "")
+                    state = parent.goal_store.load(goal_id) if goal_id else None
+                    if state is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"goal '{goal_id}' not found"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if state.tenant_id != effective_tenant:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: goal belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    with parent._goals_lock:
+                        active = parent._active_goals.get(goal_id)
+                    if active is not None:
+                        active[1].cancel("cancelled via A2UI userAction")
+                    elif state.status == "running":
+                        state.status = "cancelled"
+                        parent.goal_store.save(state)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"messages": render_goal_surface(state), "goal": state.to_dict()},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+
+                if action.name == "resume_goal":
+                    goal_id = str(action.context.get("goal_id") or "")
+                    state = parent.goal_store.load(goal_id) if goal_id else None
+                    if state is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"goal '{goal_id}' not found"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if state.tenant_id != effective_tenant:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: goal belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    approved = action.context.get("approved") if isinstance(action.context.get("approved"), bool) else None
+                    state.status = "running"
+                    parent.goal_store.save(state)
+                    if not self._launch_goal_worker(goal_id, ctx, approved=approved):
+                        self._send_json(HTTPStatus.CONFLICT, {"error": f"goal '{goal_id}' is already running"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    self._send_json(
+                        HTTPStatus.ACCEPTED,
+                        {"messages": render_goal_surface(state), "goal": state.to_dict()},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"unsupported A2UI action: {action.name}"}, extra_headers=self._reply_headers(req_id))
+
             def _handle_goal_cancel(self, path: str, body: dict[str, Any], req_id: str) -> None:
                 parts = path.strip("/").split("/")
                 if len(parts) != 4:
@@ -680,6 +852,151 @@ class HarnessHTTPServer:
                     return
                 resp_req_id = req_id or (ctx.trace_id if ctx else "")
                 self._send_json(HTTPStatus.ACCEPTED, state.to_dict(), extra_headers=self._reply_headers(resp_req_id))
+
+            def _extract_a2a_context(self, body: dict[str, Any], req_id: str) -> RunContext:
+                meta_ctx = ((body.get("params") or {}).get("metadata") or {}).get("context")
+                if isinstance(meta_ctx, dict):
+                    data = dict(meta_ctx)
+                    if req_id and not data.get("trace_id"):
+                        data["trace_id"] = req_id
+                    return RunContext.from_dict(data)
+                tenant = (self.headers.get("X-Tenant-ID") or "").strip() or "default"
+                user = (self.headers.get("X-User-ID") or "").strip() or "anonymous"
+                return RunContext(tenant_id=tenant, user_id=user, trace_id=req_id) if req_id else RunContext(tenant_id=tenant, user_id=user)
+
+            def _handle_a2a(self, body: dict[str, Any], req_id: str) -> None:
+                ctx = self._extract_a2a_context(body, req_id)
+                method = str(body.get("method") or "")
+                if method in {"message/stream", "SendStreamingMessage"}:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    if req_id:
+                        self.send_header("X-Request-ID", req_id)
+                    self.end_headers()
+                    try:
+                        for frame_obj in parent.a2a_adapter.stream_jsonrpc(body, context=ctx):
+                            frame = f"data: {json.dumps(frame_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                            try:
+                                self.wfile.write(frame)
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                break
+                    except Exception as exc:
+                        parent._record_error_metric()
+                        err_obj = {"jsonrpc": "2.0", "id": body.get("id"), "error": {"code": -32603, "message": str(exc)}}
+                        try:
+                            self.wfile.write(f"data: {json.dumps(err_obj)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+                    self.close_connection = True
+                    return
+
+                rpc_resp = parent.a2a_adapter.handle_jsonrpc(body, context=ctx)
+                self._send_json(HTTPStatus.OK, rpc_resp, extra_headers=self._reply_headers(req_id))
+
+            def _handle_a2ui_action(self, body: dict[str, Any], req_id: str) -> None:
+                try:
+                    action = A2UIUserAction.from_dict(body)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_headers=self._reply_headers(req_id))
+                    return
+                ctx = self._build_context(body, req_id)
+                if ctx is None:
+                    header_tenant = (self.headers.get("X-Tenant-ID") or "").strip()
+                    if header_tenant:
+                        ctx = RunContext(tenant_id=header_tenant, trace_id=req_id) if req_id else RunContext(tenant_id=header_tenant)
+                effective_tenant = ctx.tenant_id if ctx else "default"
+
+                if action.name in {"approve", "reject"}:
+                    session_id = str(action.context.get("session_id") or "")
+                    if not session_id:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "action context requires 'session_id'"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    store = parent.runner.session_store or parent._goal_session_store
+                    session = store.load(session_id)
+                    if session is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"session '{session_id}' not found"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if session.tenant_id != effective_tenant:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: session belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if session.pending_approval is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"session '{session_id}' has no pending approval"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if not self._acquire_slot(req_id):
+                        return
+                    try:
+                        res = parent.runner.resume(
+                            session,
+                            approved=(action.name == "approve"),
+                            approver_note=str(action.context.get("note") or f"a2ui:{action.name}"),
+                            context=ctx,
+                        )
+                        if parent.runner.session_store is None:
+                            store.save(session)
+                    except Exception as exc:
+                        parent._record_error_metric()
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    finally:
+                        parent._concurrency_sem.release()
+                    parent._record_result_metrics(res)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"messages": render_result_surface(res, session_id=session.session_id), "result": _result_to_dict(res)},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+
+                if action.name == "cancel_goal":
+                    goal_id = str(action.context.get("goal_id") or "")
+                    state = parent.goal_store.load(goal_id) if goal_id else None
+                    if state is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"goal '{goal_id}' not found"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if state.tenant_id != effective_tenant:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: goal belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    with parent._goals_lock:
+                        active = parent._active_goals.get(goal_id)
+                    if active is not None:
+                        active[1].cancel("cancelled via A2UI userAction")
+                    elif state.status == "running":
+                        state.status = "cancelled"
+                        parent.goal_store.save(state)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"messages": render_goal_surface(state), "goal": state.to_dict()},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+
+                if action.name == "resume_goal":
+                    goal_id = str(action.context.get("goal_id") or "")
+                    state = parent.goal_store.load(goal_id) if goal_id else None
+                    if state is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"goal '{goal_id}' not found"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    if state.tenant_id != effective_tenant:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: goal belongs to another tenant"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    approved = action.context.get("approved") if isinstance(action.context.get("approved"), bool) else None
+                    state.status = "running"
+                    parent.goal_store.save(state)
+                    if not self._launch_goal_worker(goal_id, ctx, approved=approved):
+                        self._send_json(HTTPStatus.CONFLICT, {"error": f"goal '{goal_id}' is already running"}, extra_headers=self._reply_headers(req_id))
+                        return
+                    self._send_json(
+                        HTTPStatus.ACCEPTED,
+                        {"messages": render_goal_surface(state), "goal": state.to_dict()},
+                        extra_headers=self._reply_headers(req_id),
+                    )
+                    return
+
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"unsupported A2UI action: {action.name}"}, extra_headers=self._reply_headers(req_id))
 
         return Handler
 

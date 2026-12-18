@@ -44,7 +44,17 @@ ok = verify_webhook_signature(raw_request_body_bytes, headers["X-Signature-256"]
   - `POST /v1/goals/{goal_id}/resume` -> resumes an interrupted, paused (`waiting_approval`), or timed-out goal from its persisted checkpoint.
   - Prometheus exposes `agent_harness_goals_active` gauge on `GET /metrics`.
 
-## 6. Docker Quick Deploy
+## 6. A2A & A2UI Open Protocol Interoperability (v1.2.0)
+
+- **A2A (Agent2Agent Protocol)**:
+  - Public discovery at `GET /.well-known/agent-card.json` (and `/.well-known/agent.json`).
+  - Authenticated JSON-RPC 2.0 endpoint at `POST /a2a` (`message/send`, `message/stream` SSE, `tasks/get`, `tasks/cancel`) with tenant-scoped task isolation (`-32003` on cross-tenant access) and `waiting_approval` mapped to `input-required`.
+  - Use `A2AClient(url).to_tool_spec()` to mount remote A2A agents as tools with `X-Tenant-ID` / `X-Request-ID` propagation.
+- **A2UI (Agent-to-User Interface Protocol v0.8 / v0.9)**:
+  - `render_approval_surface()`, `render_result_surface()`, `render_goal_surface()`, and `validate_a2ui_messages()` enforce the trusted `DEFAULT_A2UI_COMPONENTS` allowlist.
+  - Query `GET /v1/goals/{goal_id}?format=a2ui` for declarative goal cards and submit client clicks (`approve`, `reject`, `cancel_goal`, `resume_goal`) to `POST /v1/a2ui/action`.
+
+## 7. Docker Quick Deploy
 
 ```bash
 docker build -t agent-harness-mini:1.0.0 .

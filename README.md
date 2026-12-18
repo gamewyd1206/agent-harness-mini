@@ -223,7 +223,26 @@ state = goal_runner.run(
 # 中断或批准挂起后可按 goal_id 断点续跑：goal_runner.resume(state.goal_id, approved=True)
 ```
 
-### 6. 命令行使用
+### 6. A2A 跨 Agent 互联与 A2UI 声明式交互协议（v1.2.0）
+
+同时打通 **MCP（接工具）+ A2A（连其他 Agent）+ A2UI（驱动任意前端原生界面）**：
+
+- **A2A Server（自动随 `HarnessHTTPServer` 开启）**：
+  - `GET /.well-known/agent-card.json`（及 `/.well-known/agent.json`）：发布标准 Agent Card 能力描述
+  - `POST /a2a`：JSON-RPC 2.0 `message/send`、`message/stream`（SSE 流式）、`tasks/get`、`tasks/cancel`；高危审批挂起映射为标准 `input-required`
+- **A2A Client 委托远程 Agent**：
+  ```python
+  from agent_harness import A2AClient
+
+  remote = A2AClient("http://remote-agent:8080", api_key="secret")
+  card = remote.discover()
+  tool = remote.to_tool_spec()  # 直接作为工具挂载给本地 AgentRunner
+  ```
+- **A2UI（v0.8 / v0.9 声明式 UI + `userAction` 闭环）**：
+  - `A2UISurfaceBuilder` / `render_result_surface` / `render_approval_surface` / `render_goal_surface` / `A2UIOutputSink`
+  - `GET /v1/goals/{id}?format=a2ui` 返回目标进度卡片；`POST /v1/a2ui/action` 直接响应前端按钮事件（`approve` / `reject` / `cancel_goal` / `resume_goal`）
+
+### 7. 命令行使用
 
 在项目根目录创建 `.env`（参考 `.env.example`，CLI 会自动加载）：
 
