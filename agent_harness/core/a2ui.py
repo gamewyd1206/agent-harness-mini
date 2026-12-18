@@ -15,7 +15,6 @@ from .types import PendingApproval, RunResult
 
 A2UI_STANDARD_CATALOG_V08 = "https://a2ui.org/specification/v0_8/standard_catalog_definition.json"
 A2UI_STANDARD_CATALOG_V09 = "https://a2ui.org/specification/v0_9/standard_catalog_definition.json"
-
 DEFAULT_A2UI_COMPONENTS = frozenset(
     {"Column", "Row", "Card", "Text", "Button", "TextField", "CheckBox", "Badge", "List", "Divider", "Icon", "Image"}
 )
@@ -26,16 +25,11 @@ def _utc_now() -> str:
 
 
 def _normalize_version(protocol_version: str) -> str:
-    ver = str(protocol_version).strip().lstrip("v")
-    if ver.startswith("0.9"):
-        return "0.9"
-    return "0.8"
+    return "0.9" if str(protocol_version).strip().lstrip("v").startswith("0.9") else "0.8"
 
 
 @dataclass
 class A2UIComponent:
-    """Single declarative UI component belonging to a trusted A2UI catalog."""
-
     id: str
     component_type: str
     props: dict[str, Any] = field(default_factory=dict)
@@ -49,8 +43,6 @@ class A2UIComponent:
 
 @dataclass
 class A2UIUserAction:
-    """Client -> Agent interaction payload emitted when a user triggers an A2UI action."""
-
     name: str
     surface_id: str
     source_component_id: str = ""
@@ -58,28 +50,16 @@ class A2UIUserAction:
     timestamp: str = field(default_factory=_utc_now)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "userAction": {
-                "name": self.name,
-                "surfaceId": self.surface_id,
-                "sourceComponentId": self.source_component_id,
-                "timestamp": self.timestamp,
-                "context": dict(self.context),
-            }
-        }
+        return {"userAction": {"name": self.name, "surfaceId": self.surface_id, "sourceComponentId": self.source_component_id, "timestamp": self.timestamp, "context": dict(self.context)}}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "A2UIUserAction":
         raw = data.get("userAction") if isinstance(data.get("userAction"), dict) else data
-        if not isinstance(raw, dict):
-            raise ValueError("A2UIUserAction payload must be an object.")
-        name = str(raw.get("name") or "").strip()
-        surface_id = str(raw.get("surfaceId") or raw.get("surface_id") or "").strip()
-        if not name:
+        if not isinstance(raw, dict) or not str(raw.get("name") or "").strip():
             raise ValueError("A2UIUserAction requires non-empty 'name'.")
         return cls(
-            name=name,
-            surface_id=surface_id or "default",
+            name=str(raw["name"]).strip(),
+            surface_id=str(raw.get("surfaceId") or raw.get("surface_id") or "").strip() or "default",
             source_component_id=str(raw.get("sourceComponentId") or raw.get("source_component_id") or ""),
             context=dict(raw.get("context") or {}),
             timestamp=str(raw.get("timestamp") or _utc_now()),
@@ -99,18 +79,10 @@ def _to_v08_value_entry(key: str, val: Any) -> dict[str, Any]:
 class A2UISurfaceBuilder:
     """Fluent builder producing A2UI v0.8 or v0.9 JSON messages for a Surface."""
 
-    def __init__(
-        self,
-        surface_id: str,
-        *,
-        catalog_id: str | None = None,
-        protocol_version: str = "0.8",
-    ) -> None:
+    def __init__(self, surface_id: str, *, catalog_id: str | None = None, protocol_version: str = "0.8") -> None:
         self.surface_id = surface_id
         self.protocol_version = _normalize_version(protocol_version)
-        self.catalog_id = catalog_id or (
-            A2UI_STANDARD_CATALOG_V09 if self.protocol_version == "0.9" else A2UI_STANDARD_CATALOG_V08
-        )
+        self.catalog_id = catalog_id or (A2UI_STANDARD_CATALOG_V09 if self.protocol_version == "0.9" else A2UI_STANDARD_CATALOG_V08)
         self._components: list[A2UIComponent] = []
         self._data: dict[str, Any] = {}
 
@@ -119,35 +91,16 @@ class A2UISurfaceBuilder:
         return self
 
     def text(self, comp_id: str, text_value: str, *, usage_hint: str = "body") -> "A2UISurfaceBuilder":
-        val = text_value if self.protocol_version == "0.9" else {"literalString": text_value}
-        props: dict[str, Any] = {"text": val}
         if self.protocol_version == "0.9":
-            props["variant"] = usage_hint
-        else:
-            props["usageHint"] = usage_hint
-        return self.add_component(comp_id, "Text", **props)
+            return self.add_component(comp_id, "Text", text=text_value, variant=usage_hint)
+        return self.add_component(comp_id, "Text", text={"literalString": text_value}, usageHint=usage_hint)
 
-    def button(
-        self,
-        comp_id: str,
-        label_id: str,
-        action_name: str,
-        *,
-        context: dict[str, Any] | None = None,
-        primary: bool = False,
-    ) -> "A2UISurfaceBuilder":
-        ctx_items: Any
-        if self.protocol_version == "0.9":
-            ctx_items = dict(context or {})
-        else:
-            ctx_items = [
-                {"key": k, "value": {"literalString": v} if isinstance(v, str) else {"literalNumber": v} if isinstance(v, (int, float)) and not isinstance(v, bool) else {"literalBoolean": bool(v)}}
-                for k, v in (context or {}).items()
-            ]
-        props: dict[str, Any] = {
-            "child": label_id,
-            "action": {"name": action_name, "context": ctx_items},
-        }
+    def button(self, comp_id: str, label_id: str, action_name: str, *, context: dict[str, Any] | None = None, primary: bool = False) -> "A2UISurfaceBuilder":
+        ctx = dict(context or {}) if self.protocol_version == "0.9" else [
+            {"key": k, "value": {"literalString": v} if isinstance(v, str) else {"literalNumber": v} if isinstance(v, (int, float)) and not isinstance(v, bool) else {"literalBoolean": bool(v)}}
+            for k, v in (context or {}).items()
+        ]
+        props: dict[str, Any] = {"child": label_id, "action": {"name": action_name, "context": ctx}}
         if primary:
             props["primary"] = True
         return self.add_component(comp_id, "Button", **props)
@@ -156,12 +109,10 @@ class A2UISurfaceBuilder:
         return self.add_component(comp_id, "Card", child=child_id)
 
     def column(self, comp_id: str, children: list[str]) -> "A2UISurfaceBuilder":
-        payload = list(children) if self.protocol_version == "0.9" else {"explicitList": list(children)}
-        return self.add_component(comp_id, "Column", children=payload)
+        return self.add_component(comp_id, "Column", children=list(children) if self.protocol_version == "0.9" else {"explicitList": list(children)})
 
     def row(self, comp_id: str, children: list[str]) -> "A2UISurfaceBuilder":
-        payload = list(children) if self.protocol_version == "0.9" else {"explicitList": list(children)}
-        return self.add_component(comp_id, "Row", children=payload)
+        return self.add_component(comp_id, "Row", children=list(children) if self.protocol_version == "0.9" else {"explicitList": list(children)})
 
     def text_field(self, comp_id: str, label: str, value_path: str) -> "A2UISurfaceBuilder":
         if self.protocol_version == "0.9":
@@ -169,235 +120,109 @@ class A2UISurfaceBuilder:
         return self.add_component(comp_id, "TextField", label={"literalString": label}, text={"path": value_path})
 
     def set_data(self, path: str, value: Any) -> "A2UISurfaceBuilder":
-        key = path.lstrip("/") or "value"
-        self._data[key] = value
+        self._data[path.lstrip("/") or "value"] = value
         return self
 
     def build_messages(self, root_id: str) -> list[dict[str, Any]]:
         if self.protocol_version == "0.9":
             msgs: list[dict[str, Any]] = [
-                {
-                    "version": "v0.9",
-                    "createSurface": {"surfaceId": self.surface_id, "catalogId": self.catalog_id},
-                },
-                {
-                    "version": "v0.9",
-                    "updateComponents": {
-                        "surfaceId": self.surface_id,
-                        "components": [c.to_v09_dict() for c in self._components],
-                    },
-                },
+                {"version": "v0.9", "createSurface": {"surfaceId": self.surface_id, "catalogId": self.catalog_id}},
+                {"version": "v0.9", "updateComponents": {"surfaceId": self.surface_id, "components": [c.to_v09_dict() for c in self._components]}},
             ]
             if self._data:
-                msgs.append(
-                    {
-                        "version": "v0.9",
-                        "updateDataModel": {"surfaceId": self.surface_id, "path": "/", "value": dict(self._data)},
-                    }
-                )
+                msgs.append({"version": "v0.9", "updateDataModel": {"surfaceId": self.surface_id, "path": "/", "value": dict(self._data)}})
             return msgs
-
-        msgs = [
-            {
-                "surfaceUpdate": {
-                    "surfaceId": self.surface_id,
-                    "components": [c.to_v08_dict() for c in self._components],
-                }
-            }
-        ]
+        msgs = [{"surfaceUpdate": {"surfaceId": self.surface_id, "components": [c.to_v08_dict() for c in self._components]}}]
         if self._data:
-            msgs.append(
-                {
-                    "dataModelUpdate": {
-                        "surfaceId": self.surface_id,
-                        "contents": [_to_v08_value_entry(k, v) for k, v in self._data.items()],
-                    }
-                }
-            )
-        msgs.append(
-            {
-                "beginRendering": {
-                    "surfaceId": self.surface_id,
-                    "root": root_id,
-                    "catalogId": self.catalog_id,
-                }
-            }
-        )
+            msgs.append({"dataModelUpdate": {"surfaceId": self.surface_id, "contents": [_to_v08_value_entry(k, v) for k, v in self._data.items()]}})
+        msgs.append({"beginRendering": {"surfaceId": self.surface_id, "root": root_id, "catalogId": self.catalog_id}})
         return msgs
 
 
 def delete_surface_message(surface_id: str, *, protocol_version: str = "0.8") -> dict[str, Any]:
+    msg: dict[str, Any] = {"deleteSurface": {"surfaceId": surface_id}}
     if _normalize_version(protocol_version) == "0.9":
-        return {"version": "v0.9", "deleteSurface": {"surfaceId": surface_id}}
-    return {"deleteSurface": {"surfaceId": surface_id}}
+        msg["version"] = "v0.9"
+    return msg
 
 
 def a2ui_to_jsonl(messages: list[dict[str, Any]]) -> str:
     return "\n".join(json.dumps(m, ensure_ascii=False) for m in messages) + ("\n" if messages else "")
 
 
-def validate_a2ui_messages(
-    messages: list[dict[str, Any]],
-    *,
-    allowed_components: set[str] | frozenset[str] | None = None,
-) -> list[str]:
+def validate_a2ui_messages(messages: list[dict[str, Any]], *, allowed_components: set[str] | frozenset[str] | None = None) -> list[str]:
     """Validate A2UI envelope keys and enforce trusted component catalog allowlist."""
     allow = set(allowed_components or DEFAULT_A2UI_COMPONENTS)
-    known_keys = {
-        "surfaceUpdate",
-        "dataModelUpdate",
-        "beginRendering",
-        "deleteSurface",
-        "createSurface",
-        "updateComponents",
-        "updateDataModel",
-    }
+    known = {"surfaceUpdate", "dataModelUpdate", "beginRendering", "deleteSurface", "createSurface", "updateComponents", "updateDataModel"}
     errors: list[str] = []
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             errors.append(f"message[{idx}]: expected object")
             continue
-        payload_keys = [k for k in msg if k != "version"]
-        if len(payload_keys) != 1 or payload_keys[0] not in known_keys:
-            errors.append(f"message[{idx}]: invalid A2UI message envelope keys {payload_keys!r}")
+        keys = [k for k in msg if k != "version"]
+        if len(keys) != 1 or keys[0] not in known:
+            errors.append(f"message[{idx}]: invalid A2UI message envelope keys {keys!r}")
             continue
-        key = payload_keys[0]
-        if key in {"surfaceUpdate", "updateComponents"}:
-            comps = (msg[key] or {}).get("components") or []
-            for comp in comps:
-                raw_comp = comp.get("component")
-                if isinstance(raw_comp, dict):
-                    types = list(raw_comp.keys())
-                elif isinstance(raw_comp, str):
-                    types = [raw_comp]
-                else:
+        if keys[0] in {"surfaceUpdate", "updateComponents"}:
+            for comp in (msg[keys[0]] or {}).get("components") or []:
+                raw = comp.get("component")
+                types = list(raw.keys()) if isinstance(raw, dict) else ([raw] if isinstance(raw, str) else [])
+                if not types:
                     errors.append(f"message[{idx}]: invalid component definition in {comp!r}")
-                    continue
                 for ctype in types:
                     if ctype not in allow:
                         errors.append(f"message[{idx}]: untrusted component '{ctype}' not in catalog")
     return errors
 
 
-def render_approval_surface(
-    pending: PendingApproval,
-    *,
-    session_id: str,
-    surface_id: str | None = None,
-    protocol_version: str = "0.8",
-) -> list[dict[str, Any]]:
-    """Build an interactive A2UI approval card for a paused dangerous tool call."""
+def render_approval_surface(pending: PendingApproval, *, session_id: str, surface_id: str | None = None, protocol_version: str = "0.8") -> list[dict[str, Any]]:
     call = pending.tool_calls[pending.call_index]
-    sid = surface_id or f"approval_{session_id}"
-    b = A2UISurfaceBuilder(sid, protocol_version=protocol_version)
-    args_preview = json.dumps(call.arguments, ensure_ascii=False)[:300]
+    b = A2UISurfaceBuilder(surface_id or f"approval_{session_id}", protocol_version=protocol_version)
     b.text("title", f"Approval Required: {call.name}", usage_hint="h3")
     b.text("reason", pending.reason or "Human confirmation required before execution.")
-    b.text("args", f"Arguments: {args_preview}", usage_hint="caption")
-    b.text("approve_lbl", "Approve")
-    b.text("reject_lbl", "Reject")
-    b.button(
-        "approve_btn",
-        "approve_lbl",
-        "approve",
-        context={"session_id": session_id, "call_index": pending.call_index, "tool": call.name},
-        primary=True,
-    )
-    b.button(
-        "reject_btn",
-        "reject_lbl",
-        "reject",
-        context={"session_id": session_id, "call_index": pending.call_index, "tool": call.name},
-    )
-    b.row("actions", ["approve_btn", "reject_btn"])
-    b.column("layout", ["title", "reason", "args", "actions"])
-    b.card("root", "layout")
-    b.set_data("session_id", session_id)
-    b.set_data("tool", call.name)
-    return b.build_messages("root")
+    b.text("args", f"Arguments: {json.dumps(call.arguments, ensure_ascii=False)[:300]}", usage_hint="caption")
+    b.text("approve_lbl", "Approve").text("reject_lbl", "Reject")
+    ctx = {"session_id": session_id, "call_index": pending.call_index, "tool": call.name}
+    b.button("approve_btn", "approve_lbl", "approve", context=ctx, primary=True).button("reject_btn", "reject_lbl", "reject", context=ctx)
+    b.row("actions", ["approve_btn", "reject_btn"]).column("layout", ["title", "reason", "args", "actions"]).card("root", "layout")
+    return b.set_data("session_id", session_id).set_data("tool", call.name).build_messages("root")
 
 
-def render_result_surface(
-    result: RunResult,
-    *,
-    session_id: str = "",
-    surface_id: str | None = None,
-    protocol_version: str = "0.8",
-) -> list[dict[str, Any]]:
-    """Build an A2UI surface representing a RunResult (or HITL approval card if paused)."""
+def render_result_surface(result: RunResult, *, session_id: str = "", surface_id: str | None = None, protocol_version: str = "0.8") -> list[dict[str, Any]]:
     if result.pending_approval is not None and session_id:
-        return render_approval_surface(
-            result.pending_approval,
-            session_id=session_id,
-            surface_id=surface_id,
-            protocol_version=protocol_version,
-        )
-    sid = surface_id or f"run_{result.run_id}"
-    b = A2UISurfaceBuilder(sid, protocol_version=protocol_version)
+        return render_approval_surface(result.pending_approval, session_id=session_id, surface_id=surface_id, protocol_version=protocol_version)
+    b = A2UISurfaceBuilder(surface_id or f"run_{result.run_id}", protocol_version=protocol_version)
     b.text("title", f"Run {result.run_id} ({result.branch})", usage_hint="h3")
-    b.text(
-        "meta",
-        f"Status: {result.stopped_reason} | Steps: {result.steps} | Tokens: {result.usage.total_tokens} | Cost: ${result.cost_usd:.6f}",
-        usage_hint="caption",
-    )
+    b.text("meta", f"Status: {result.stopped_reason} | Steps: {result.steps} | Tokens: {result.usage.total_tokens} | Cost: ${result.cost_usd:.6f}", usage_hint="caption")
     b.text("body", result.final_output[:3000] or "(empty)")
     children = ["title", "meta", "body"]
     if result.parsed_output is not None:
         b.text("structured", json.dumps(result.parsed_output, ensure_ascii=False, indent=2)[:1500], usage_hint="caption")
         children.append("structured")
-    b.column("layout", children)
-    b.card("root", "layout")
-    b.set_data("run_id", result.run_id)
-    b.set_data("stopped_reason", result.stopped_reason)
-    return b.build_messages("root")
+    return b.column("layout", children).card("root", "layout").set_data("run_id", result.run_id).set_data("stopped_reason", result.stopped_reason).build_messages("root")
 
 
-def render_goal_surface(
-    state: GoalState,
-    *,
-    surface_id: str | None = None,
-    protocol_version: str = "0.8",
-) -> list[dict[str, Any]]:
-    """Build an A2UI progress & control card for an unattended GoalRunner GoalState."""
-    sid = surface_id or f"goal_{state.goal_id}"
-    b = A2UISurfaceBuilder(sid, protocol_version=protocol_version)
+def render_goal_surface(state: GoalState, *, surface_id: str | None = None, protocol_version: str = "0.8") -> list[dict[str, Any]]:
+    b = A2UISurfaceBuilder(surface_id or f"goal_{state.goal_id}", protocol_version=protocol_version)
     max_cycles = state.spec.max_cycles if state.spec else state.cycles_completed
     b.text("title", f"Goal {state.goal_id} [{state.status}]", usage_hint="h3")
     b.text("objective", f"Objective: {state.objective[:500]}")
-    b.text(
-        "metrics",
-        f"Cycles: {state.cycles_completed}/{max_cycles} | Steps: {state.total_steps} | "
-        f"Tokens: {state.total_tokens} | Cost: ${state.total_cost_usd:.6f}",
-        usage_hint="caption",
-    )
+    b.text("metrics", f"Cycles: {state.cycles_completed}/{max_cycles} | Steps: {state.total_steps} | Tokens: {state.total_tokens} | Cost: ${state.total_cost_usd:.6f}", usage_hint="caption")
     b.text("verifier", f"Verifier: {state.last_verifier_detail[:500] or '-'}", usage_hint="caption")
     children = ["title", "objective", "metrics", "verifier"]
     if state.status == "running":
-        b.text("cancel_lbl", "Cancel Goal")
-        b.button("cancel_btn", "cancel_lbl", "cancel_goal", context={"goal_id": state.goal_id})
+        b.text("cancel_lbl", "Cancel Goal").button("cancel_btn", "cancel_lbl", "cancel_goal", context={"goal_id": state.goal_id})
         children.append("cancel_btn")
     elif state.status in {"waiting_approval", "cancelled", "stalled", "timeout", "max_cycles"}:
-        b.text("resume_lbl", "Resume Goal")
-        b.button("resume_btn", "resume_lbl", "resume_goal", context={"goal_id": state.goal_id}, primary=True)
+        b.text("resume_lbl", "Resume Goal").button("resume_btn", "resume_lbl", "resume_goal", context={"goal_id": state.goal_id}, primary=True)
         children.append("resume_btn")
-    b.column("layout", children)
-    b.card("root", "layout")
-    b.set_data("goal_id", state.goal_id)
-    b.set_data("status", state.status)
-    return b.build_messages("root")
+    return b.column("layout", children).card("root", "layout").set_data("goal_id", state.goal_id).set_data("status", state.status).build_messages("root")
 
 
 class A2UIOutputSink:
     """OutputSink rendering RunResult into A2UI JSONL files and/or callback delivery."""
 
-    def __init__(
-        self,
-        path_template: str | Path | None = None,
-        *,
-        protocol_version: str = "0.8",
-        on_messages: Callable[[RunResult, list[dict[str, Any]]], Any] | None = None,
-        name: str = "a2ui",
-    ) -> None:
+    def __init__(self, path_template: str | Path | None = None, *, protocol_version: str = "0.8", on_messages: Callable[[RunResult, list[dict[str, Any]]], Any] | None = None, name: str = "a2ui") -> None:
         self.path_template = str(path_template) if path_template is not None else None
         self.protocol_version = _normalize_version(protocol_version)
         self.on_messages = on_messages

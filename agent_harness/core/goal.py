@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -24,6 +24,10 @@ from .types import CancelToken, RunContext, RunResult, Usage
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_id(raw: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in raw)
 
 
 @dataclass
@@ -57,21 +61,7 @@ class GoalSpec:
         return self.session_id or f"{self.goal_id}_sess"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "objective": self.objective,
-            "goal_id": self.goal_id,
-            "session_id": self.session_id,
-            "max_cycles": self.max_cycles,
-            "max_wall_seconds": self.max_wall_seconds,
-            "max_cost_usd": self.max_cost_usd,
-            "max_total_tokens": self.max_total_tokens,
-            "max_stall_cycles": self.max_stall_cycles,
-            "cooldown_s": self.cooldown_s,
-            "progress_every": self.progress_every,
-            "done_marker": self.done_marker,
-            "continuation_prompt": self.continuation_prompt,
-            "metadata": dict(self.metadata),
-        }
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GoalSpec":
@@ -108,18 +98,7 @@ class CycleRecord:
     finished_at: str = field(default_factory=_utc_now)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "cycle": self.cycle,
-            "run_id": self.run_id,
-            "stopped_reason": self.stopped_reason,
-            "steps": self.steps,
-            "tokens": self.tokens,
-            "cost_usd": self.cost_usd,
-            "verified": self.verified,
-            "verifier_detail": self.verifier_detail,
-            "output_preview": self.output_preview,
-            "finished_at": self.finished_at,
-        }
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "CycleRecord":
@@ -146,7 +125,7 @@ class GoalState:
     session_id: str
     tenant_id: str = "default"
     user_id: str = "anonymous"
-    status: str = "pending"  # "pending" | "running" | "achieved" | "waiting_approval" | "cancelled" | "stalled" | "budget_exceeded" | "quota_exceeded" | "timeout" | "max_cycles" | "error"
+    status: str = "pending"
     cycles_completed: int = 0
     stall_cycles: int = 0
     total_steps: int = 0
@@ -162,27 +141,7 @@ class GoalState:
     history: list[CycleRecord] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "goal_id": self.goal_id,
-            "objective": self.objective,
-            "session_id": self.session_id,
-            "tenant_id": self.tenant_id,
-            "user_id": self.user_id,
-            "status": self.status,
-            "cycles_completed": self.cycles_completed,
-            "stall_cycles": self.stall_cycles,
-            "total_steps": self.total_steps,
-            "total_tokens": self.total_tokens,
-            "total_cost_usd": self.total_cost_usd,
-            "elapsed_seconds": self.elapsed_seconds,
-            "last_output": self.last_output,
-            "last_verifier_detail": self.last_verifier_detail,
-            "last_signature": self.last_signature,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "spec": self.spec.to_dict() if self.spec else None,
-            "history": [c.to_dict() for c in self.history],
-        }
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GoalState":
@@ -218,16 +177,13 @@ def done_marker_verifier(marker: str = "GOAL_COMPLETE") -> GoalVerifier:
 
     def _verify(res: RunResult, _state: GoalState) -> GoalCheckResult:
         ok = marker in (res.final_output or "")
-        detail = f"Found completion marker '{marker}'." if ok else f"Marker '{marker}' not present yet."
-        return GoalCheckResult(passed=ok, detail=detail)
+        return GoalCheckResult(passed=ok, detail=f"Found completion marker '{marker}'." if ok else f"Marker '{marker}' not present yet.")
 
     return _verify
 
 
 def file_exists_verifier(
-    paths: list[str | Path],
-    *,
-    must_contain: dict[str | Path, str] | None = None,
+    paths: list[str | Path], *, must_contain: dict[str | Path, str] | None = None
 ) -> GoalVerifier:
     """Pass when all target files exist (and optionally contain required substrings)."""
     targets = [Path(p) for p in paths]
@@ -240,56 +196,37 @@ def file_exists_verifier(
         for path, needle in substrings.items():
             if not path.is_file():
                 return GoalCheckResult(passed=False, detail=f"Missing file for content check: {path}")
-            content = path.read_text(encoding="utf-8", errors="replace")
-            if needle not in content:
+            if needle not in path.read_text(encoding="utf-8", errors="replace"):
                 return GoalCheckResult(passed=False, detail=f"File '{path}' missing expected content: {needle!r}")
         return GoalCheckResult(passed=True, detail=f"Verified {len(targets)} file(s).")
 
     return _verify
 
 
-def command_verifier(
-    command: str | list[str],
-    *,
-    cwd: str | Path = ".",
-    timeout_s: float = 60.0,
-) -> GoalVerifier:
+def command_verifier(command: str | list[str], *, cwd: str | Path = ".", timeout_s: float = 60.0) -> GoalVerifier:
     """Run a shell/exec command (e.g. test suite) and pass when exit code == 0."""
     work_dir = str(Path(cwd).resolve())
 
     def _verify(_res: RunResult, _state: GoalState) -> GoalCheckResult:
         try:
             proc = subprocess.run(
-                command,
-                cwd=work_dir,
-                shell=isinstance(command, str),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
+                command, cwd=work_dir, shell=isinstance(command, str), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s
             )
         except subprocess.TimeoutExpired:
             return GoalCheckResult(passed=False, detail=f"Verification command timed out after {timeout_s}s.")
-        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        preview = output[-600:] if len(output) > 600 else output
+        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-600:]
         if proc.returncode == 0:
-            return GoalCheckResult(passed=True, detail=f"Command passed (rc=0). {preview}".strip())
-        return GoalCheckResult(passed=False, detail=f"Command failed (rc={proc.returncode}): {preview}".strip())
+            return GoalCheckResult(passed=True, detail=f"Command passed (rc=0). {output}".strip())
+        return GoalCheckResult(passed=False, detail=f"Command failed (rc={proc.returncode}): {output}".strip())
 
     return _verify
 
 
 @runtime_checkable
 class GoalStore(Protocol):
-    """Persistence protocol for autonomous GoalState checkpoints."""
-
     def save(self, state: GoalState) -> None: ...
-
     def load(self, goal_id: str) -> GoalState | None: ...
-
     def list_states(self, *, tenant_id: str | None = None) -> list[GoalState]: ...
-
     def delete(self, goal_id: str) -> None: ...
 
 
@@ -301,9 +238,8 @@ class MemoryGoalStore:
         self._items: dict[str, dict[str, Any]] = {}
 
     def save(self, state: GoalState) -> None:
-        snap = state.to_dict()
         with self._lock:
-            self._items[state.goal_id] = snap
+            self._items[state.goal_id] = state.to_dict()
 
     def load(self, goal_id: str) -> GoalState | None:
         with self._lock:
@@ -313,9 +249,7 @@ class MemoryGoalStore:
     def list_states(self, *, tenant_id: str | None = None) -> list[GoalState]:
         with self._lock:
             out = [GoalState.from_dict(raw) for raw in self._items.values()]
-        if tenant_id is not None:
-            out = [s for s in out if s.tenant_id == tenant_id]
-        return out
+        return [s for s in out if tenant_id is None or s.tenant_id == tenant_id]
 
     def delete(self, goal_id: str) -> None:
         with self._lock:
@@ -340,24 +274,16 @@ class FileGoalStore:
             return ref
 
     def _path_for(self, goal_id: str) -> Path:
-        safe = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in goal_id)
-        return self.directory / f"{safe}.goal.json"
+        return self.directory / f"{_safe_id(goal_id)}.goal.json"
 
     def save(self, state: GoalState) -> None:
-        ref = self._lock_for(state.goal_id)
-        with ref.lock:
-            atomic_write_text(
-                self._path_for(state.goal_id),
-                json.dumps(state.to_dict(), ensure_ascii=False, indent=2),
-            )
+        with self._lock_for(state.goal_id).lock:
+            atomic_write_text(self._path_for(state.goal_id), json.dumps(state.to_dict(), ensure_ascii=False, indent=2))
 
     def load(self, goal_id: str) -> GoalState | None:
-        ref = self._lock_for(goal_id)
-        with ref.lock:
+        with self._lock_for(goal_id).lock:
             target = self._path_for(goal_id)
-            if not target.is_file():
-                return None
-            return GoalState.from_dict(json.loads(target.read_text(encoding="utf-8")))
+            return GoalState.from_dict(json.loads(target.read_text(encoding="utf-8"))) if target.is_file() else None
 
     def list_states(self, *, tenant_id: str | None = None) -> list[GoalState]:
         states: list[GoalState] = []
@@ -371,8 +297,7 @@ class FileGoalStore:
         return states
 
     def delete(self, goal_id: str) -> None:
-        ref = self._lock_for(goal_id)
-        with ref.lock:
+        with self._lock_for(goal_id).lock:
             target = self._path_for(goal_id)
             if target.is_file():
                 target.unlink()
@@ -381,7 +306,7 @@ class FileGoalStore:
 class GoalRunner:
     """Long-running unattended autonomous Goal Mode supervisor with checkpoints, verifiers, and progress push."""
 
-    _TERMINAL_CYCLE_STOPS = frozenset({"waiting_approval", "cancelled", "quota_exceeded", "budget_exceeded"})
+    _TERMINAL_STOPS = frozenset({"waiting_approval", "cancelled", "quota_exceeded", "budget_exceeded"})
 
     def __init__(
         self,
@@ -405,12 +330,6 @@ class GoalRunner:
         self.on_cycle = on_cycle
 
     @staticmethod
-    def _normalize_check(raw: GoalCheckResult | tuple[bool, str]) -> GoalCheckResult:
-        if isinstance(raw, GoalCheckResult):
-            return raw
-        return GoalCheckResult(passed=bool(raw[0]), detail=str(raw[1]))
-
-    @staticmethod
     def _build_cycle_prompt(spec: GoalSpec, state: GoalState, *, next_cycle: int) -> str:
         if next_cycle == 1:
             return (
@@ -418,55 +337,70 @@ class GoalRunner:
                 f"Objective:\n{spec.objective}\n\n"
                 f"Work autonomously using available tools. When completely verified and done, include '{spec.done_marker}' in your response."
             )
-        if spec.continuation_prompt:
-            base = spec.continuation_prompt
-        else:
-            base = (
-                f"Continue autonomous progress toward the objective without repeating finished work.\n"
-                f"When fully completed and verified, include '{spec.done_marker}'."
-            )
-        gap = state.last_verifier_detail or "Previous cycle did not satisfy completion verifier yet."
-        return (
-            f"[Autonomous Goal Cycle {next_cycle}/{spec.max_cycles}]\n"
-            f"Objective: {spec.objective}\n"
-            f"Previous verifier feedback: {gap}\n\n"
-            f"{base}"
+        base = spec.continuation_prompt or (
+            f"Continue autonomous progress toward the objective without repeating finished work.\n"
+            f"When fully completed and verified, include '{spec.done_marker}'."
         )
+        gap = state.last_verifier_detail or "Previous cycle did not satisfy completion verifier yet."
+        return f"[Autonomous Goal Cycle {next_cycle}/{spec.max_cycles}]\nObjective: {spec.objective}\nPrevious verifier feedback: {gap}\n\n{base}"
 
     def _notify_progress(self, state: GoalState, context: RunContext, *, is_final: bool = False) -> None:
         if self.progress_sinks is None:
             return
         tag = "final" if is_final else f"cycle {state.cycles_completed}"
         summary = (
-            f"[Goal `{state.goal_id}` | {tag}] status={state.status} | "
-            f"cycles={state.cycles_completed} | steps={state.total_steps} | "
-            f"tokens={state.total_tokens} | cost=${state.total_cost_usd:.6f}\n"
-            f"Objective: {state.objective}\n"
-            f"Verifier: {state.last_verifier_detail or '-'}\n\n"
-            f"{state.last_output[:1500]}"
+            f"[Goal `{state.goal_id}` | {tag}] status={state.status} | cycles={state.cycles_completed} | "
+            f"steps={state.total_steps} | tokens={state.total_tokens} | cost=${state.total_cost_usd:.6f}\n"
+            f"Objective: {state.objective}\nVerifier: {state.last_verifier_detail or '-'}\n\n{state.last_output[:1500]}"
         )
-        synthetic = RunResult(
-            run_id=f"{state.goal_id}_c{state.cycles_completed}",
-            branch=self.runner.branch_name,
-            provider=self.runner.provider.name,
-            final_output=summary,
-            steps=state.total_steps,
-            stopped_reason=state.status,
-            usage=Usage(total_tokens=state.total_tokens),
-            cost_usd=state.total_cost_usd,
-            context=context,
+        self.progress_sinks.deliver(
+            RunResult(
+                run_id=f"{state.goal_id}_c{state.cycles_completed}",
+                branch=self.runner.branch_name,
+                provider=self.runner.provider.name,
+                final_output=summary,
+                steps=state.total_steps,
+                stopped_reason=state.status,
+                usage=Usage(total_tokens=state.total_tokens),
+                cost_usd=state.total_cost_usd,
+                context=context,
+            )
         )
-        self.progress_sinks.deliver(synthetic)
 
     @staticmethod
     def _limit_breached(spec: GoalSpec, state: GoalState, elapsed: float) -> str | None:
         if spec.max_wall_seconds is not None and elapsed >= spec.max_wall_seconds:
             return "timeout"
-        if spec.max_cost_usd is not None and state.total_cost_usd >= spec.max_cost_usd:
-            return "budget_exceeded"
-        if spec.max_total_tokens is not None and state.total_tokens >= spec.max_total_tokens:
+        if (spec.max_cost_usd is not None and state.total_cost_usd >= spec.max_cost_usd) or (
+            spec.max_total_tokens is not None and state.total_tokens >= spec.max_total_tokens
+        ):
             return "budget_exceeded"
         return None
+
+    def _finish(self, state: GoalState, status: str, ctx: RunContext, mono_start: float, base_elapsed: float) -> GoalState:
+        state.status = status
+        state.elapsed_seconds = base_elapsed + (time.monotonic() - mono_start)
+        state.updated_at = _utc_now()
+        self.goal_store.save(state)
+        self._notify_progress(state, ctx, is_final=True)
+        return state
+
+    @staticmethod
+    def _record_cycle(state: GoalState, cycle: int, res: RunResult, verified: bool, detail: str) -> None:
+        state.last_verifier_detail = detail
+        state.history.append(
+            CycleRecord(
+                cycle=cycle,
+                run_id=res.run_id,
+                stopped_reason=res.stopped_reason,
+                steps=res.steps,
+                tokens=res.usage.total_tokens,
+                cost_usd=res.cost_usd,
+                verified=verified,
+                verifier_detail=detail[:300],
+                output_preview=res.final_output[:300],
+            )
+        )
 
     def _execute(
         self,
@@ -482,231 +416,87 @@ class GoalRunner:
         run_ctx = context or RunContext(tenant_id=state.tenant_id, user_id=state.user_id)
         active_verifier = verifier or self.verifier or done_marker_verifier(spec.done_marker)
         session = self.session_store.load(state.session_id) or Session(
-            session_id=state.session_id,
-            branch=self.runner.branch_name,
-            tenant_id=run_ctx.tenant_id,
+            session_id=state.session_id, branch=self.runner.branch_name, tenant_id=run_ctx.tenant_id
         )
-
-        state.status = "running"
-        state.updated_at = _utc_now()
+        state.status, state.updated_at = "running", _utc_now()
         self.goal_store.save(state)
 
-        mono_start = time.monotonic()
-        base_elapsed = state.elapsed_seconds
-        approval_pending = pending_approval_decision
-
+        mono_start, base_elapsed, approval_pending = time.monotonic(), state.elapsed_seconds, pending_approval_decision
         while state.cycles_completed < spec.max_cycles:
+            elapsed = base_elapsed + (time.monotonic() - mono_start)
             if cancel_token is not None and cancel_token.cancelled:
-                state.status = "cancelled"
-                state.elapsed_seconds = base_elapsed + (time.monotonic() - mono_start)
-                state.updated_at = _utc_now()
-                self.goal_store.save(state)
-                self._notify_progress(state, run_ctx, is_final=True)
-                return state
-
-            breach = self._limit_breached(spec, state, base_elapsed + (time.monotonic() - mono_start))
-            if breach is not None:
-                state.status = breach
-                state.elapsed_seconds = base_elapsed + (time.monotonic() - mono_start)
-                state.updated_at = _utc_now()
-                self.goal_store.save(state)
-                self._notify_progress(state, run_ctx, is_final=True)
-                return state
+                return self._finish(state, "cancelled", run_ctx, mono_start, base_elapsed)
+            if (breach := self._limit_breached(spec, state, elapsed)) is not None:
+                return self._finish(state, breach, run_ctx, mono_start, base_elapsed)
 
             next_cycle = state.cycles_completed + 1
             if approval_pending is not None and session.pending_approval is not None:
                 approved, note = approval_pending
                 approval_pending = None
-                res = self.runner.resume(
-                    session,
-                    approved=approved,
-                    approver_note=note,
-                    context=run_ctx,
-                    cancel_token=cancel_token,
-                    dry_run=dry_run,
-                )
+                res = self.runner.resume(session, approved=approved, approver_note=note, context=run_ctx, cancel_token=cancel_token, dry_run=dry_run)
             else:
                 approval_pending = None
-                prompt = self._build_cycle_prompt(spec, state, next_cycle=next_cycle)
-                res = self.runner.run(
-                    prompt,
-                    session=session,
-                    context=run_ctx,
-                    cancel_token=cancel_token,
-                    dry_run=dry_run,
-                )
-
+                res = self.runner.run(self._build_cycle_prompt(spec, state, next_cycle=next_cycle), session=session, context=run_ctx, cancel_token=cancel_token, dry_run=dry_run)
             self.session_store.save(session)
 
-            now_elapsed = base_elapsed + (time.monotonic() - mono_start)
             state.cycles_completed += 1
             state.total_steps += res.steps
             state.total_tokens += res.usage.total_tokens
             state.total_cost_usd += res.cost_usd
-            state.elapsed_seconds = now_elapsed
+            state.elapsed_seconds = base_elapsed + (time.monotonic() - mono_start)
             state.last_output = res.final_output
             state.updated_at = _utc_now()
 
-            if res.stopped_reason in self._TERMINAL_CYCLE_STOPS:
-                state.last_verifier_detail = res.final_output
-                state.history.append(
-                    CycleRecord(
-                        cycle=next_cycle,
-                        run_id=res.run_id,
-                        stopped_reason=res.stopped_reason,
-                        steps=res.steps,
-                        tokens=res.usage.total_tokens,
-                        cost_usd=res.cost_usd,
-                        verified=False,
-                        verifier_detail=res.final_output[:300],
-                        output_preview=res.final_output[:300],
-                    )
-                )
-                state.status = res.stopped_reason
-                self.goal_store.save(state)
+            if res.stopped_reason in self._TERMINAL_STOPS:
+                self._record_cycle(state, next_cycle, res, False, res.final_output)
                 if self.on_cycle is not None:
                     self.on_cycle(state, res)
-                self._notify_progress(state, run_ctx, is_final=True)
-                return state
+                return self._finish(state, res.stopped_reason, run_ctx, mono_start, base_elapsed)
 
             if res.stopped_reason == "error":
                 state.stall_cycles += 1
-                state.last_verifier_detail = res.final_output
-                state.history.append(
-                    CycleRecord(
-                        cycle=next_cycle,
-                        run_id=res.run_id,
-                        stopped_reason="error",
-                        steps=res.steps,
-                        tokens=res.usage.total_tokens,
-                        cost_usd=res.cost_usd,
-                        verified=False,
-                        verifier_detail=res.final_output[:300],
-                        output_preview=res.final_output[:300],
-                    )
-                )
-                if spec.max_stall_cycles > 0 and state.stall_cycles >= spec.max_stall_cycles:
-                    state.status = "error"
-                    self.goal_store.save(state)
-                    if self.on_cycle is not None:
-                        self.on_cycle(state, res)
-                    self._notify_progress(state, run_ctx, is_final=True)
-                    return state
+                self._record_cycle(state, next_cycle, res, False, res.final_output)
                 self.goal_store.save(state)
                 if self.on_cycle is not None:
                     self.on_cycle(state, res)
+                if spec.max_stall_cycles > 0 and state.stall_cycles >= spec.max_stall_cycles:
+                    return self._finish(state, "error", run_ctx, mono_start, base_elapsed)
             else:
-                chk = self._normalize_check(active_verifier(res, state))
-                state.last_verifier_detail = chk.detail
-                state.history.append(
-                    CycleRecord(
-                        cycle=next_cycle,
-                        run_id=res.run_id,
-                        stopped_reason=res.stopped_reason,
-                        steps=res.steps,
-                        tokens=res.usage.total_tokens,
-                        cost_usd=res.cost_usd,
-                        verified=chk.passed,
-                        verifier_detail=chk.detail[:300],
-                        output_preview=res.final_output[:300],
-                    )
-                )
+                raw_chk = active_verifier(res, state)
+                chk = raw_chk if isinstance(raw_chk, GoalCheckResult) else GoalCheckResult(passed=bool(raw_chk[0]), detail=str(raw_chk[1]))
+                self._record_cycle(state, next_cycle, res, chk.passed, chk.detail)
                 if chk.passed:
                     state.stall_cycles = 0
-                    state.status = "achieved"
-                    self.goal_store.save(state)
                     if self.on_cycle is not None:
                         self.on_cycle(state, res)
-                    self._notify_progress(state, run_ctx, is_final=True)
-                    return state
+                    return self._finish(state, "achieved", run_ctx, mono_start, base_elapsed)
 
-                sig = chk.progress_signature or hashlib.sha256(
-                    f"{res.stopped_reason}|{res.final_output}|{chk.detail}".encode("utf-8")
-                ).hexdigest()[:16]
-                if sig == state.last_signature or res.stopped_reason == "loop_detected":
-                    state.stall_cycles += 1
-                else:
-                    state.stall_cycles = 0
+                sig = chk.progress_signature or hashlib.sha256(f"{res.stopped_reason}|{res.final_output}|{chk.detail}".encode("utf-8")).hexdigest()[:16]
+                state.stall_cycles = state.stall_cycles + 1 if (sig == state.last_signature or res.stopped_reason == "loop_detected") else 0
                 state.last_signature = sig
                 self.goal_store.save(state)
                 if self.on_cycle is not None:
                     self.on_cycle(state, res)
-
                 if spec.max_stall_cycles > 0 and state.stall_cycles >= spec.max_stall_cycles:
-                    state.status = "stalled"
-                    self.goal_store.save(state)
-                    self._notify_progress(state, run_ctx, is_final=True)
-                    return state
+                    return self._finish(state, "stalled", run_ctx, mono_start, base_elapsed)
 
-            breach = self._limit_breached(spec, state, base_elapsed + (time.monotonic() - mono_start))
-            if breach is not None:
-                state.status = breach
-                self.goal_store.save(state)
-                self._notify_progress(state, run_ctx, is_final=True)
-                return state
-
+            if (breach := self._limit_breached(spec, state, base_elapsed + (time.monotonic() - mono_start))) is not None:
+                return self._finish(state, breach, run_ctx, mono_start, base_elapsed)
             if cancel_token is not None and cancel_token.cancelled:
-                state.status = "cancelled"
-                self.goal_store.save(state)
-                self._notify_progress(state, run_ctx, is_final=True)
-                return state
-
+                return self._finish(state, "cancelled", run_ctx, mono_start, base_elapsed)
             if spec.progress_every > 0 and state.cycles_completed % spec.progress_every == 0:
                 self._notify_progress(state, run_ctx, is_final=False)
-
             if state.cycles_completed < spec.max_cycles and spec.cooldown_s > 0:
-                if cancel_token is not None:
-                    cancel_token.wait(spec.cooldown_s)
-                else:
-                    time.sleep(spec.cooldown_s)
+                cancel_token.wait(spec.cooldown_s) if cancel_token is not None else time.sleep(spec.cooldown_s)
 
-        state.status = "max_cycles"
-        state.elapsed_seconds = base_elapsed + (time.monotonic() - mono_start)
-        state.updated_at = _utc_now()
-        self.goal_store.save(state)
-        self._notify_progress(state, run_ctx, is_final=True)
-        return state
+        return self._finish(state, "max_cycles", run_ctx, mono_start, base_elapsed)
 
-    def run(
-        self,
-        spec: GoalSpec,
-        *,
-        context: RunContext | None = None,
-        cancel_token: CancelToken | None = None,
-        verifier: GoalVerifier | None = None,
-        dry_run: bool | None = None,
-    ) -> GoalState:
+    def run(self, spec: GoalSpec, *, context: RunContext | None = None, cancel_token: CancelToken | None = None, verifier: GoalVerifier | None = None, dry_run: bool | None = None) -> GoalState:
         run_ctx = context or RunContext()
-        state = GoalState(
-            goal_id=spec.goal_id,
-            objective=spec.objective,
-            session_id=spec.resolved_session_id(),
-            tenant_id=run_ctx.tenant_id,
-            user_id=run_ctx.user_id,
-            status="pending",
-            spec=spec,
-        )
-        return self._execute(
-            state,
-            spec,
-            context=run_ctx,
-            cancel_token=cancel_token,
-            verifier=verifier,
-            dry_run=dry_run,
-        )
+        state = GoalState(goal_id=spec.goal_id, objective=spec.objective, session_id=spec.resolved_session_id(), tenant_id=run_ctx.tenant_id, user_id=run_ctx.user_id, status="pending", spec=spec)
+        return self._execute(state, spec, context=run_ctx, cancel_token=cancel_token, verifier=verifier, dry_run=dry_run)
 
-    def resume(
-        self,
-        goal_id: str,
-        *,
-        approved: bool | None = None,
-        approver_note: str = "",
-        extra_cycles: int = 0,
-        context: RunContext | None = None,
-        cancel_token: CancelToken | None = None,
-        verifier: GoalVerifier | None = None,
-        dry_run: bool | None = None,
-    ) -> GoalState:
+    def resume(self, goal_id: str, *, approved: bool | None = None, approver_note: str = "", extra_cycles: int = 0, context: RunContext | None = None, cancel_token: CancelToken | None = None, verifier: GoalVerifier | None = None, dry_run: bool | None = None) -> GoalState:
         state = self.goal_store.load(goal_id)
         if state is None:
             raise KeyError(f"Goal '{goal_id}' not found.")
@@ -714,24 +504,12 @@ class GoalRunner:
             return state
         if state.status == "waiting_approval" and approved is None:
             raise ValueError(f"Goal '{goal_id}' is waiting_approval; pass approved=True or approved=False.")
-
         spec = state.spec or GoalSpec(goal_id=state.goal_id, objective=state.objective, session_id=state.session_id)
         if extra_cycles > 0:
             spec.max_cycles = max(spec.max_cycles, state.cycles_completed + extra_cycles)
-        state.spec = spec
-        state.stall_cycles = 0
-
+        state.spec, state.stall_cycles = spec, 0
         run_ctx = context or RunContext(tenant_id=state.tenant_id, user_id=state.user_id)
-        decision = (approved, approver_note) if approved is not None else None
-        return self._execute(
-            state,
-            spec,
-            context=run_ctx,
-            cancel_token=cancel_token,
-            verifier=verifier,
-            dry_run=dry_run,
-            pending_approval_decision=decision,
-        )
+        return self._execute(state, spec, context=run_ctx, cancel_token=cancel_token, verifier=verifier, dry_run=dry_run, pending_approval_decision=(approved, approver_note) if approved is not None else None)
 
     async def arun(self, spec: GoalSpec, **kwargs: Any) -> GoalState:
         return await asyncio.to_thread(self.run, spec, **kwargs)
