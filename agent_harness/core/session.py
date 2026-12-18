@@ -4,10 +4,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import uuid
 
 from .types import Message, PendingApproval
+
+
+def atomic_write_text(target: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a same-directory temp file and os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 @dataclass
@@ -55,7 +72,7 @@ class Session:
                     ensure_ascii=False,
                 )
             )
-        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        atomic_write_text(target, "\n".join(lines) + "\n")
         return target
 
     @classmethod

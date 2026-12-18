@@ -8,7 +8,7 @@ import threading
 from typing import Annotated, Any, Protocol, runtime_checkable
 import uuid
 
-from .session import Session
+from .session import Session, atomic_write_text
 from .tools import ToolSpec, tool
 from .trace import TraceRecorder
 from .types import Message, PendingApproval
@@ -63,29 +63,42 @@ class MemorySessionStore:
 
 
 class FileSessionStore:
-    """Stores each Session as <directory>/<session_id>.session.jsonl."""
+    """Thread-safe per-session-id store writing <directory>/<session_id>.session.jsonl atomically."""
 
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
+        self._locks_guard = threading.Lock()
+        self._session_locks: dict[str, threading.Lock] = {}
+
+    def _lock_for(self, session_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[session_id] = lock
+            return lock
 
     def _path_for(self, session_id: str) -> Path:
         safe_id = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in session_id)
         return self.directory / f"{safe_id}.session.jsonl"
 
     def save(self, session: Session) -> None:
-        session.save(self._path_for(session.session_id))
+        with self._lock_for(session.session_id):
+            session.save(self._path_for(session.session_id))
 
     def load(self, session_id: str) -> Session | None:
-        target = self._path_for(session_id)
-        if not target.is_file():
-            return None
-        return Session.load(target)
+        with self._lock_for(session_id):
+            target = self._path_for(session_id)
+            if not target.is_file():
+                return None
+            return Session.load(target)
 
     def delete(self, session_id: str) -> None:
-        target = self._path_for(session_id)
-        if target.is_file():
-            target.unlink()
+        with self._lock_for(session_id):
+            target = self._path_for(session_id)
+            if target.is_file():
+                target.unlink()
 
 
 @runtime_checkable
@@ -182,7 +195,7 @@ class FileArtifactStore:
         safe_name = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in name)[:32] or "artifact"
         safe_tenant = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in tenant_id)[:16] or "default"
         artifact_id = f"{safe_tenant}_{safe_name}_{uuid.uuid4().hex[:8]}"
-        self._path_for(artifact_id).write_text(content, encoding="utf-8")
+        atomic_write_text(self._path_for(artifact_id), content)
         return artifact_id
 
     def get(self, artifact_id: str) -> str | None:

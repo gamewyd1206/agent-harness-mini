@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP microservice wrapper (REST + SSE + Resume) built on stdlib ThreadingHTTPServer."""
+"""Zero-dependency HTTP microservice wrapper (REST + SSE + Resume + Ops) built on stdlib ThreadingHTTPServer."""
 
 from __future__ import annotations
 
@@ -8,10 +8,15 @@ import hmac
 import json
 import threading
 from typing import Any
+from urllib import parse as urllib_parse
 
 from .runner import AgentRunner
 from .session import Session
-from .types import Attachment, Event, RunContext, RunResult
+from .types import Attachment, CancelToken, Event, RunContext, RunResult
+
+
+class _PayloadTooLargeError(ValueError):
+    pass
 
 
 def _result_to_dict(res: RunResult) -> dict[str, Any]:
@@ -23,6 +28,8 @@ def _result_to_dict(res: RunResult) -> dict[str, Any]:
         "parsed_output": res.parsed_output,
         "steps": res.steps,
         "stopped_reason": res.stopped_reason,
+        "finish_reason": res.finish_reason,
+        "truncated": res.truncated,
         "total_tokens": res.usage.total_tokens,
         "cost_usd": res.cost_usd,
         "trace_path": res.trace_path,
@@ -58,7 +65,7 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class HarnessHTTPServer:
-    """Embeds an AgentRunner behind HTTP endpoints (/healthz, /v1/runs, /v1/runs/stream, /v1/sessions/:id/resume)."""
+    """Production HTTP microservice exposing /healthz, /metrics, /v1/runs, /v1/runs/stream, /resume, /dlq/retry, and /quotas."""
 
     def __init__(
         self,
@@ -67,13 +74,62 @@ class HarnessHTTPServer:
         host: str = "127.0.0.1",
         port: int = 8080,
         api_key: str | None = None,
+        max_body_bytes: int = 2 * 1024 * 1024,
     ) -> None:
         self.runner = runner
         self.host = host
         self.port = port
         self.api_key = api_key
+        self.max_body_bytes = max(1, int(max_body_bytes))
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+        self._metrics_lock = threading.Lock()
+        self._runs_total = 0
+        self._runs_by_reason: dict[str, int] = {}
+        self._tokens_total = 0
+        self._cost_usd_total = 0.0
+        self._errors_total = 0
+
+    def _record_result_metrics(self, res: RunResult) -> None:
+        with self._metrics_lock:
+            self._runs_total += 1
+            self._runs_by_reason[res.stopped_reason] = self._runs_by_reason.get(res.stopped_reason, 0) + 1
+            self._tokens_total += res.usage.total_tokens
+            self._cost_usd_total += res.cost_usd
+            if res.stopped_reason == "error":
+                self._errors_total += 1
+
+    def _record_error_metric(self) -> None:
+        with self._metrics_lock:
+            self._errors_total += 1
+
+    def render_prometheus_metrics(self) -> str:
+        dlq_pending = 0
+        if self.runner.output_sinks is not None and self.runner.output_sinks.dead_letter_store is not None:
+            dlq_pending = len(self.runner.output_sinks.dead_letter_store.list_entries())
+        with self._metrics_lock:
+            lines = [
+                "# TYPE agent_harness_runs_total counter",
+                f"agent_harness_runs_total {self._runs_total}",
+                "# TYPE agent_harness_runs_by_reason counter",
+            ]
+            for reason, count in sorted(self._runs_by_reason.items()):
+                safe_reason = reason.replace('"', '\\"')
+                lines.append(f'agent_harness_runs_by_reason{{reason="{safe_reason}"}} {count}')
+            lines.extend(
+                [
+                    "# TYPE agent_harness_tokens_total counter",
+                    f"agent_harness_tokens_total {self._tokens_total}",
+                    "# TYPE agent_harness_cost_usd_total counter",
+                    f"agent_harness_cost_usd_total {self._cost_usd_total:.6f}",
+                    "# TYPE agent_harness_errors_total counter",
+                    f"agent_harness_errors_total {self._errors_total}",
+                    "# TYPE agent_harness_dlq_pending gauge",
+                    f"agent_harness_dlq_pending {dlq_pending}",
+                ]
+            )
+        return "\n".join(lines) + "\n"
 
     def _make_handler(self):
         parent = self
@@ -84,16 +140,27 @@ class HarnessHTTPServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(status, "application/json; charset=utf-8", body)
+
             def _read_json(self) -> dict[str, Any]:
-                length = int(self.headers.get("Content-Length") or "0")
+                raw_len = self.headers.get("Content-Length") or "0"
+                try:
+                    length = int(raw_len)
+                except ValueError as exc:
+                    raise ValueError("invalid Content-Length header") from exc
+                if length < 0:
+                    raise ValueError("negative Content-Length header")
+                if length > parent.max_body_bytes:
+                    raise _PayloadTooLargeError(f"payload exceeds max_body_bytes ({parent.max_body_bytes})")
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 data = json.loads(raw.decode("utf-8"))
                 if not isinstance(data, dict):
@@ -110,12 +177,34 @@ class HarnessHTTPServer:
                 return bool(candidate) and hmac.compare_digest(candidate, parent.api_key)
 
             def do_GET(self) -> None:  # noqa: N802
-                if self.path.split("?", 1)[0] == "/healthz":
+                path = self.path.split("?", 1)[0]
+                if path == "/healthz":
                     self._send_json(
                         HTTPStatus.OK,
-                        {"status": "ok", "version": "0.6.0", "branch": parent.runner.branch_name},
+                        {"status": "ok", "version": "1.0.0", "branch": parent.runner.branch_name},
                     )
                     return
+
+                if path == "/metrics":
+                    text = parent.render_prometheus_metrics()
+                    self._send_bytes(HTTPStatus.OK, "text/plain; version=0.0.4; charset=utf-8", text.encode("utf-8"))
+                    return
+
+                if path.startswith("/v1/"):
+                    if not self._authorized():
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                        return
+                    if path.startswith("/v1/quotas/"):
+                        tenant_id = urllib_parse.unquote(path[len("/v1/quotas/") :]).strip("/")
+                        if not tenant_id:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "tenant_id is required"})
+                            return
+                        if parent.runner.quota_manager is None:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "runner has no quota_manager configured"})
+                            return
+                        self._send_json(HTTPStatus.OK, parent.runner.quota_manager.snapshot(tenant_id))
+                        return
+
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
             def do_POST(self) -> None:  # noqa: N802
@@ -126,8 +215,34 @@ class HarnessHTTPServer:
 
                 try:
                     body = self._read_json()
+                except _PayloadTooLargeError as exc:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)})
+                    return
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON: {exc}"})
+                    return
+
+                if path == "/v1/dlq/retry":
+                    pipeline = parent.runner.output_sinks
+                    if pipeline is None or pipeline.dead_letter_store is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "runner has no dead_letter_store configured"})
+                        return
+                    try:
+                        receipts = pipeline.retry_dead_letters()
+                    except Exception as exc:
+                        parent._record_error_metric()
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "replayed": len(receipts),
+                            "receipts": [
+                                {"sink": r.sink_name, "ok": r.ok, "skipped": r.skipped, "target": r.target, "detail": r.detail}
+                                for r in receipts
+                            ],
+                        },
+                    )
                     return
 
                 if path in {"/v1/runs", "/v1/runs/stream"}:
@@ -137,6 +252,7 @@ class HarnessHTTPServer:
                         return
                     ctx_raw = body.get("context")
                     ctx = RunContext.from_dict(ctx_raw) if isinstance(ctx_raw, dict) else None
+                    effective_tenant = ctx.tenant_id if ctx else "default"
                     atts = [Attachment.from_dict(a) for a in (body.get("attachments") or []) if isinstance(a, dict)]
                     schema = body.get("response_schema") if isinstance(body.get("response_schema"), dict) else None
                     dry_run = body.get("dry_run") if isinstance(body.get("dry_run"), bool) else None
@@ -146,21 +262,30 @@ class HarnessHTTPServer:
                     if isinstance(session_id, str) and session_id:
                         store = parent.runner.session_store
                         loaded = store.load(session_id) if store else None
+                        if loaded is not None and loaded.tenant_id != effective_tenant:
+                            self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: session belongs to another tenant"})
+                            return
                         session = loaded or Session(
                             session_id=session_id,
                             branch=parent.runner.branch_name,
-                            tenant_id=ctx.tenant_id if ctx else "default",
+                            tenant_id=effective_tenant,
                         )
 
                     if path == "/v1/runs":
-                        res = parent.runner.run(
-                            prompt,
-                            attachments=atts or None,
-                            session=session,
-                            context=ctx,
-                            response_schema=schema,
-                            dry_run=dry_run,
-                        )
+                        try:
+                            res = parent.runner.run(
+                                prompt,
+                                attachments=atts or None,
+                                session=session,
+                                context=ctx,
+                                response_schema=schema,
+                                dry_run=dry_run,
+                            )
+                        except Exception as exc:
+                            parent._record_error_metric()
+                            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+                            return
+                        parent._record_result_metrics(res)
                         self._send_json(HTTPStatus.OK, _result_to_dict(res))
                         return
 
@@ -170,19 +295,36 @@ class HarnessHTTPServer:
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    for ev in parent.runner.run_stream(
-                        prompt,
-                        attachments=atts or None,
-                        session=session,
-                        context=ctx,
-                        response_schema=schema,
-                        dry_run=dry_run,
-                        stream_tokens=True,
-                    ):
-                        payload = json.dumps(_event_to_dict(ev), ensure_ascii=False)
-                        frame = f"event: {ev.type}\ndata: {payload}\n\n".encode("utf-8")
-                        self.wfile.write(frame)
-                        self.wfile.flush()
+                    cancel_token = CancelToken()
+                    try:
+                        for ev in parent.runner.run_stream(
+                            prompt,
+                            attachments=atts or None,
+                            session=session,
+                            context=ctx,
+                            cancel_token=cancel_token,
+                            response_schema=schema,
+                            dry_run=dry_run,
+                            stream_tokens=True,
+                        ):
+                            if ev.type == "run_end" and isinstance(ev.data.get("result"), RunResult):
+                                parent._record_result_metrics(ev.data["result"])
+                            payload = json.dumps(_event_to_dict(ev), ensure_ascii=False)
+                            frame = f"event: {ev.type}\ndata: {payload}\n\n".encode("utf-8")
+                            try:
+                                self.wfile.write(frame)
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                cancel_token.cancel("client disconnected")
+                                break
+                    except Exception as exc:
+                        parent._record_error_metric()
+                        err_frame = f"event: error\ndata: {json.dumps({'error': f'{type(exc).__name__}: {exc}'})}\n\n".encode("utf-8")
+                        try:
+                            self.wfile.write(err_frame)
+                            self.wfile.flush()
+                        except OSError:
+                            pass
                     self.close_connection = True
                     return
 
@@ -200,14 +342,24 @@ class HarnessHTTPServer:
                     if session is None:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"session '{session_id}' not found"})
                         return
+                    ctx_raw = body.get("context")
+                    ctx = RunContext.from_dict(ctx_raw) if isinstance(ctx_raw, dict) else None
+                    effective_tenant = ctx.tenant_id if ctx else "default"
+                    if session.tenant_id != effective_tenant:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: session belongs to another tenant"})
+                        return
                     if session.pending_approval is None:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"session '{session_id}' has no pending approval"})
                         return
                     approved = bool(body.get("approved", False))
                     note = str(body.get("note", ""))
-                    ctx_raw = body.get("context")
-                    ctx = RunContext.from_dict(ctx_raw) if isinstance(ctx_raw, dict) else None
-                    res = parent.runner.resume(session, approved=approved, approver_note=note, context=ctx)
+                    try:
+                        res = parent.runner.resume(session, approved=approved, approver_note=note, context=ctx)
+                    except Exception as exc:
+                        parent._record_error_metric()
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+                        return
+                    parent._record_result_metrics(res)
                     self._send_json(HTTPStatus.OK, _result_to_dict(res))
                     return
 

@@ -80,6 +80,7 @@ from .core import (
     tool,
     truncate_output,
     validate_json_schema,
+    validate_webhook_url,
     verify_webhook_signature,
     wecom_webhook_sink,
 )
@@ -100,7 +101,7 @@ from .providers import (
     post_sse,
 )
 
-__version__ = "0.6.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "AgentRunner",
@@ -199,6 +200,7 @@ __all__ = [
     "tool",
     "truncate_output",
     "validate_json_schema",
+    "validate_webhook_url",
     "verify_webhook_signature",
     "wecom_webhook_sink",
 ]

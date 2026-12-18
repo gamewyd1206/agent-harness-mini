@@ -12,9 +12,9 @@
   - `RunContext`：透传 `tenant_id` / `user_id` / `roles` / `trace_id`，工具自动依赖注入且不暴露给模型 Schema。
   - `PolicyHook` + **可暂停/恢复审批流（Pause/Resume HITL）**：按租户/角色/参数规则执行 `allow / deny / require_approval`，服务侧可返回 `waiting_approval` 并持久挂起，审批后通过 `runner.resume()` 无缝续跑。
   - `RedactionHook`：发模型前与工具返回后自动脱敏 API Key / Bearer Token / 邮箱等敏感信息。
-- **线程/协程并发安全 + 多模态支持（Concurrency Safe & Multimodal）**：基于 `ContextVar` 实现单 `AgentRunner` 实例下的多租户高并发完全隔离；`Attachment` 支持图片/PDF 跨 OpenAI / Anthropic / Gemini 透传。
-- **确定性结果交付 + 死信队列（`OutputSink` / `DeliveryPipeline` / DLQ）**：任务结束后自动按模板归档（Markdown / JSON / JSONL / CSV / Text）或推送至 Webhook / 飞书 / 企微 / 钉钉（逐字节精准 HMAC-SHA256 签名、`X-Idempotency-Key` 与重试），失败投递自动落入 `DeadLetterStore` 并支持 `retry_dead_letters()` 补发。
-- **租户限流配额 + HTTP 微服务 + 声明式配置（v0.6）**：内置 `QuotaManager`（每分钟 RPM 限流 + 每日 Token/费用上限）、零依赖 `HarnessHTTPServer`（`/healthz`、`/v1/runs`、`/v1/runs/stream` SSE、`/v1/sessions/{id}/resume`）与 `load_runner_from_config()` JSON 一键装配。
+- **线程/协程并发安全 + 多模态支持（Concurrency Safe & Multimodal）**：基于 `ContextVar` 实现单 `AgentRunner` 实例下的多租户高并发完全隔离（含 HTTP 会话 `403` 跨租户防越权）；`Attachment` 支持图片/PDF 跨 OpenAI / Anthropic / Gemini 透传。
+- **确定性结果交付 + SSRF 防护 + 死信队列（`OutputSink` / `DeliveryPipeline` / DLQ）**：任务结束后自动按模板归档（Markdown / JSON / JSONL / CSV / Text）或推送至 Webhook / 飞书 / 企微 / 钉钉（逐字节精准 HMAC-SHA256 签名、`X-Idempotency-Key`、SSRF 内网校验与重试），失败投递原子落入 `DeadLetterStore` 并支持 `retry_dead_letters()` 补发。
+- **租户限流配额 + HTTP 微服务 + 运维观测（v1.0.0）**：内置 `QuotaManager`（每分钟 RPM 限流 + 每日 Token/费用上限）、零依赖 `HarnessHTTPServer`（`/healthz`、`/metrics` Prometheus、`/v1/runs`、`/v1/runs/stream` SSE 断连自动取消、`/v1/sessions/{id}/resume`、`/v1/dlq/retry`、`/v1/quotas/{tenant_id}`）与 `load_runner_from_config()` JSON 一键装配。
 - **可控执行、SSE 流式与异步接入（Runtime Control & Async）**：`run_stream()` / `arun()` / `arun_stream()` 实时输出逐 token `text_delta` 事件流、`CancelToken` 协同取消、`dry_run` 演练与工具调用幂等防重、`max_total_tokens` / `max_cost_usd` 硬预算熔断、只读工具并发执行、`response_schema` 结构化 JSON 校验与自纠错重试。
 - **上下文工程与可插拔存储（Compaction & Storage）**：支持 `summarize_messages` / `make_llm_compactor` 长程对话压缩，超长工具输出自动转存 `ArtifactStore` 并提供 `read_artifact` 按需分页读取；抽象 `SessionStore` / `TraceSink` 协议（内置 Memory 与 File 实现）。
 - **可扩展原语（Subagent + Skills + MCP）**：
@@ -199,9 +199,11 @@ python -m agent_harness --branch coding --provider deepseek:deepseek-chat --sess
 python -m agent_harness --replay traces/<run_id>.jsonl
 ```
 
-## 开源协作与多分支维护
+## 生产部署与多分支维护
 
-详见 [`docs/BRANCHING_STRATEGY.md`](docs/BRANCHING_STRATEGY.md)。
+- 生产部署、安全核对、Docker 启动与运维指南：[`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md)
+- 开箱即用企业配置模板：[`examples/enterprise_config.json`](examples/enterprise_config.json) & [`Dockerfile`](Dockerfile)
+- 开源协作与多分支维护：[`docs/BRANCHING_STRATEGY.md`](docs/BRANCHING_STRATEGY.md)
 
 ## License
 

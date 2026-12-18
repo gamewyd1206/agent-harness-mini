@@ -7,3 +7,5 @@ build/
 .env
 traces/
 demo_workspace/
+outputs/
+runtime_data/

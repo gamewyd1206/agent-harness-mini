@@ -257,6 +257,8 @@ class RunResult:
     pending_approval: PendingApproval | None = None
     context: RunContext | None = None
     deliveries: list[Any] = field(default_factory=list)
+    finish_reason: str = ""
+    truncated: bool = False
 
 
 _CURRENT_RUN_CONTEXT: ContextVar[RunContext | None] = ContextVar("agent_harness_run_context", default=None)

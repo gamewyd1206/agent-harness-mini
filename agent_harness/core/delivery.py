@@ -8,15 +8,18 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 from pathlib import Path
+import socket
 import threading
 import time
 from typing import Any, Callable, Protocol, runtime_checkable
-from urllib import error as urllib_error
+from urllib import error as urllib_error, parse as urllib_parse
 import uuid
 
 from ..providers.base import ProviderHTTPError, post_json
+from .session import atomic_write_text
 from .types import RunContext, RunResult, Usage
 
 
@@ -163,6 +166,48 @@ class FileOutputSink:
         return DeliveryReceipt(sink_name=self.name, ok=True, target=str(target), detail=f"wrote {self.fmt}")
 
 
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def validate_webhook_url(url: str, *, allow_private_hosts: bool = True) -> None:
+    """Validate webhook URL scheme and optionally block localhost/private/metadata SSRF targets."""
+    parsed = urllib_parse.urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Invalid webhook URL (must be http/https with hostname): {url!r}")
+    if allow_private_hosts:
+        return
+
+    host = parsed.hostname.lower().rstrip(".")
+    if host in {"localhost", "metadata.google.internal"} or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError(f"Blocked private/local webhook host: {host!r}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            return
+        for info in infos:
+            addr_raw = info[4][0].split("%", 1)[0]
+            try:
+                resolved = ipaddress.ip_address(addr_raw)
+            except ValueError:
+                continue
+            if _is_blocked_ip(resolved):
+                raise ValueError(f"Blocked webhook host '{host}' resolving to private IP {resolved}.")
+    else:
+        if _is_blocked_ip(ip_obj):
+            raise ValueError(f"Blocked private/loopback webhook IP: {host!r}")
+
+
 def verify_webhook_signature(raw_body: bytes, signature_header: str, secret: str) -> bool:
     """Verify X-Signature-256 ('sha256=<hex>') against raw HTTP body bytes."""
     if not signature_header or not secret:
@@ -172,7 +217,7 @@ def verify_webhook_signature(raw_body: bytes, signature_header: str, secret: str
 
 
 class WebhookOutputSink:
-    """Delivers RunResult to HTTP webhooks with idempotency header, exact-byte HMAC-SHA256, and retries."""
+    """Delivers RunResult to HTTP webhooks with SSRF guard, idempotency header, HMAC-SHA256, and retries."""
 
     def __init__(
         self,
@@ -183,15 +228,18 @@ class WebhookOutputSink:
         payload_builder: Callable[[RunResult], dict[str, Any]] | None = None,
         timeout_s: float = 15.0,
         max_retries: int = 2,
+        allow_private_hosts: bool = True,
         http_post: Callable[..., dict[str, Any]] = post_json,
         name: str = "webhook",
     ) -> None:
+        validate_webhook_url(url, allow_private_hosts=allow_private_hosts)
         self.url = url
         self.headers = dict(headers or {})
         self.secret = secret
         self.payload_builder = payload_builder
         self.timeout_s = timeout_s
         self.max_retries = max_retries
+        self.allow_private_hosts = allow_private_hosts
         self.http_post = http_post
         self.name = name
 
@@ -249,6 +297,7 @@ def feishu_webhook_sink(
     *,
     title: str = "Agent Harness Report",
     secret: str | None = None,
+    allow_private_hosts: bool = True,
     http_post: Callable[..., dict[str, Any]] = post_json,
     name: str = "feishu",
 ) -> WebhookOutputSink:
@@ -268,13 +317,16 @@ def feishu_webhook_sink(
             },
         }
 
-    return WebhookOutputSink(url, secret=secret, payload_builder=_build, http_post=http_post, name=name)
+    return WebhookOutputSink(
+        url, secret=secret, payload_builder=_build, allow_private_hosts=allow_private_hosts, http_post=http_post, name=name
+    )
 
 
 def wecom_webhook_sink(
     url: str,
     *,
     title: str = "Agent Harness Report",
+    allow_private_hosts: bool = True,
     http_post: Callable[..., dict[str, Any]] = post_json,
     name: str = "wecom",
 ) -> WebhookOutputSink:
@@ -288,13 +340,16 @@ def wecom_webhook_sink(
         )
         return {"msg_type": "markdown", "markdown": {"content": content}}
 
-    return WebhookOutputSink(url, payload_builder=_build, http_post=http_post, name=name)
+    return WebhookOutputSink(
+        url, payload_builder=_build, allow_private_hosts=allow_private_hosts, http_post=http_post, name=name
+    )
 
 
 def dingtalk_webhook_sink(
     url: str,
     *,
     title: str = "Agent Harness Report",
+    allow_private_hosts: bool = True,
     http_post: Callable[..., dict[str, Any]] = post_json,
     name: str = "dingtalk",
 ) -> WebhookOutputSink:
@@ -308,7 +363,9 @@ def dingtalk_webhook_sink(
         )
         return {"msgtype": "markdown", "markdown": {"title": title, "text": text}}
 
-    return WebhookOutputSink(url, payload_builder=_build, http_post=http_post, name=name)
+    return WebhookOutputSink(
+        url, payload_builder=_build, allow_private_hosts=allow_private_hosts, http_post=http_post, name=name
+    )
 
 
 class CallbackOutputSink:
@@ -438,9 +495,9 @@ class FileDeadLetterStore:
         return self.directory / f"{safe}.dlq.json"
 
     def add(self, entry: DeadLetterEntry) -> None:
-        self._path_for(entry.entry_id).write_text(
+        atomic_write_text(
+            self._path_for(entry.entry_id),
             json.dumps(entry.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
 
     def list_entries(self) -> list[DeadLetterEntry]:

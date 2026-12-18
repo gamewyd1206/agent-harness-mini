@@ -245,6 +245,7 @@ class AgentRunner:
         recent_sigs: list[str] = []
         final_output, parsed_output, pending_approval = "", None, None
         stopped_reason, steps_taken, schema_retries = "max_steps", max(0, start_step - 1), 0
+        last_finish_reason, truncated = "", False
 
         seen: dict[str, ToolResult] = {
             m.tool_call_id: ToolResult(tool_call_id=m.tool_call_id, name=m.name or "", output=m.content, ok=True)
@@ -321,6 +322,8 @@ class AgentRunner:
                     break
 
                 active_provider = getattr(self.provider, "last_used_provider", None) or self.provider.name
+                last_finish_reason = str(response.finish_reason or "")
+                truncated = last_finish_reason.lower() in {"length", "max_tokens"}
                 total_usage.add(response.usage)
                 total_cost_usd += self.cost_ledger.estimate_cost(active_provider, response.usage)
                 self.hooks.run_after_llm(step, response)
@@ -414,6 +417,7 @@ class AgentRunner:
             steps=steps_taken, stopped_reason=stopped_reason, usage=total_usage, messages=context.messages(),
             trace_path=trace_path, cost_usd=total_cost_usd, parsed_output=parsed_output,
             pending_approval=pending_approval, context=run_ctx,
+            finish_reason=last_finish_reason, truncated=truncated,
         )
 
         if self.output_sinks is not None:
@@ -427,9 +431,20 @@ class AgentRunner:
             run_id,
             "run_end",
             steps_taken,
-            {"run_id": run_id, "steps": steps_taken, "stopped_reason": stopped_reason, "total_tokens": total_usage.total_tokens, "cost_usd": total_cost_usd, "final_output": final_output},
+            {
+                "run_id": run_id,
+                "steps": steps_taken,
+                "stopped_reason": stopped_reason,
+                "finish_reason": last_finish_reason,
+                "truncated": truncated,
+                "total_tokens": total_usage.total_tokens,
+                "cost_usd": total_cost_usd,
+                "final_output": final_output,
+            },
             run_id=run_id,
             stopped_reason=stopped_reason,
+            finish_reason=last_finish_reason,
+            truncated=truncated,
             total_tokens=total_usage.total_tokens,
             cost_usd=total_cost_usd,
             result=result,

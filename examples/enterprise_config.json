@@ -1,0 +1,47 @@
+{
+  "branch": "general",
+  "workspace": "./demo_workspace",
+  "provider": [
+    "mock"
+  ],
+  "max_steps": 10,
+  "max_total_tokens": 32000,
+  "max_cost_usd": 0.5,
+  "compactor": "summarize",
+  "stream_tokens": true,
+  "redaction": {
+    "redact_emails": true
+  },
+  "policy": {
+    "require_approval_for_dangerous": true,
+    "rules": [
+      {
+        "effect": "deny",
+        "tools": ["write_file", "edit_file", "run_command"],
+        "roles": ["viewer"],
+        "reason": "Read-only viewers cannot invoke mutating tools."
+      }
+    ]
+  },
+  "quota": {
+    "default": {
+      "max_requests_per_minute": 60,
+      "max_daily_cost_usd": 10.0,
+      "max_daily_tokens": 2000000
+    }
+  },
+  "storage": {
+    "session_dir": "./runtime_data/sessions",
+    "trace_dir": "./traces",
+    "artifact_dir": "./runtime_data/artifacts",
+    "dlq_dir": "./runtime_data/dlq"
+  },
+  "output_sinks": [
+    {
+      "type": "file",
+      "path": "./outputs/{tenant_id}/{date}_{run_id}.md",
+      "format": "markdown",
+      "on_reasons": ["completed", "waiting_approval", "error"]
+    }
+  ]
+}

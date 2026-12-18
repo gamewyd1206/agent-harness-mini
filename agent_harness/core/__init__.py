@@ -17,6 +17,7 @@ from .delivery import (
     dingtalk_webhook_sink,
     feishu_webhook_sink,
     format_result,
+    validate_webhook_url,
     verify_webhook_signature,
     wecom_webhook_sink,
 )
@@ -142,6 +143,7 @@ __all__ = [
     "tool",
     "truncate_output",
     "validate_json_schema",
+    "validate_webhook_url",
     "verify_webhook_signature",
     "wecom_webhook_sink",
 ]
